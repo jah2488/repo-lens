@@ -1,0 +1,974 @@
+/// Ruby calls whose arguments cannot fit the method they call.
+/// Only where the class is certain: a call on self, `A.b`, `A.new`, and the jobs `A.perform_async` queues.
+namespace bflog.calls
+
+const NONE: u64 = bflog.params.NONE
+const ANY: u64 = 999
+/// At the end of a line, where the call goes on in the next.
+const BACKSLASH: u64 = 92
+
+/// A call and why it cannot work. `target` is where the method is.
+pub struct Wrong { pub path: str, pub line: u64, pub call: str, pub why: str, pub target: str }
+
+/// `checked` counts the calls compared with their method. `skipped` are Ruby files that could not be read.
+pub struct Result { pub wrong: Vec<Wrong>, pub checked: u64, pub skipped: Vec<str> = [] }
+
+/// The arguments a method takes. `open` is set when it takes any keyword.
+struct Takes { low: u64, high: u64, keys: Vec<str>, needed: Vec<str>, open: bool }
+
+/// The arguments a call passes.
+struct Passes { count: u64, keys: Vec<str> }
+
+/// `key` is `A::B#c` for a method of instances and `A::B.c` for one of the class.
+/// `yields` is set when it runs the block it gets, and `hands` when it may run it with another self.
+struct Method { key: str, line: u64, takes: Takes, yields: bool = false, hands: bool = false }
+
+@derive(Copy, Eq)
+enum Me { Class, Shared, Instance, Single, Unknown }
+
+/// A class, method or block, and what self is in it. `path` is the full name of the class around it and `owner` what its methods belong to.
+/// `up` is the scope around it, and `method` the number of the method around it.
+/// `taker` is the method that a block in a method is passed to, if self may be another object there, and `on` what that is called on, as `receiver` tells.
+struct Scope { path: str, owner: str, up: u64, to: u64, from: u64, me: Me, method: u64 = NONE, taker: str = "", on: Option<str> = .None }
+
+/// `on` is the constant it is called on, or empty for self.
+struct Call { scope: u64, line: u64, on: str, name: str, passes: Passes, queued: bool }
+
+/// What one file declares and calls. `testing` is set for a test, and `helper` for one that others load. `replaced` are methods that something else than `def` may define, with a `#` before those for instances only, `wild` classes where any may be, `loose` modules added to objects of any class, and `hidden` constants set in unusual ways.
+/// `stubbed` is what a test replaces for a while.
+/// `heirs` are pairs of a class and one whose methods come first, `patches` those that change the class itself, and `parents` pairs of a class and a parent as it is written. There a class goes by its last name, by its full name after `::`, and by its last name after `+` for what is included from outside.
+struct Part { testing: bool, helper: bool, scopes: Vec<Scope>, methods: Vec<Method>, calls: Vec<Call>, classes: Vec<str>, replaced: Vec<str> = [], wild: Vec<str> = [], loose: Vec<str> = [], hidden: Vec<str> = [], stubbed: Vec<str> = [], heirs: Vec<(str, str)> = [], patches: Vec<(str, str)> = [], parents: Vec<(str, str)> = [] }
+
+/// Words that define the methods named after them.
+const DEFINERS: [str; 24] = [
+    "define_method", "define_singleton_method", "alias_method", "alias_attribute", "delegate", "memoize", "def_delegators", "def_delegator", "module_function", "scope", "alias", "undef_method", "remove_method",
+    "attr", "attr_accessor", "attr_reader", "cattr_accessor", "cattr_reader", "mattr_accessor", "mattr_reader", "thread_mattr_accessor", "class_attribute", "attribute", "field",
+]
+/// Those that in a class define methods for its instances only.
+const ATTRIBUTES: [str; 6] = ["alias_attribute", "attr", "attr_accessor", "attr_reader", "attribute", "field"]
+/// Words in a class that take the name of a method and define none, by how they start.
+const HARMLESS: [str; 17] = ["private", "public", "protected", "before_", "after_", "around_", "skip_", "prepend_", "append_", "validate", "assert", "rescue_", "require", "helper_method", "set_callback", "raise", "puts"]
+/// Calls whose block has another self.
+const ELSEWHERE: [str; 9] = ["instance_eval", "instance_exec", "class_eval", "class_exec", "module_eval", "module_exec", "define_method", "define_singleton_method", "refine"]
+/// Methods of Ruby, Rails and their tests that leave self alone in a block.
+const KEEPS: [str; 105] = [
+    "each", "each_with_index", "each_with_object", "each_pair", "each_key", "each_value", "each_slice", "each_cons", "each_entry", "each_char", "each_line", "each_index", "reverse_each", "with_index", "with_object",
+    "map", "map!", "flat_map", "collect", "filter_map", "select", "select!", "filter", "reject", "reject!", "find", "detect", "find_index", "index", "rindex", "find_all", "any?", "all?", "none?", "one?",
+    "sum", "count", "inject", "reduce", "group_by", "partition", "sort_by", "sort_by!", "sort", "min_by", "max_by", "min", "max", "uniq", "zip", "to_h", "to_set", "index_by", "index_with", "tally_by", "bsearch",
+    "transform_values", "transform_keys", "deep_transform_values", "deep_transform_keys", "delete_if", "keep_if", "delete", "take_while", "drop_while", "chunk_while", "slice_when", "cycle",
+    "times", "upto", "downto", "step", "tap", "then", "yield_self", "fetch", "loop", "catch", "open", "synchronize", "timeout", "gsub", "gsub!", "sub", "sub!", "scan",
+    "transaction", "with_lock", "find_each", "find_in_batches", "in_batches", "respond_to", "benchmark", "realtime", "measure", "instrument", "silence", "travel_to",
+    "assert_raises", "assert_raise", "assert_difference", "assert_no_difference", "assert_nothing_raised", "assert_changes", "expect",
+]
+/// How tests replace a method: `A.stub(:b, 1)`, `A.stubs(b: 1)`, `receive(:b)`.
+const STUBS: [str; 11] = ["stub", "stubs", "expects", "receive", "receive_messages", "receive_message_chain", "should_receive", "stub_any_instance", "stub_const", "stub_instance_method", "stub_method"]
+const SENDS: [str; 3] = ["send", "public_send", "__send__"]
+/// What a job is built on, by the first part of its name.
+const JOBS: [str; 3] = ["Sidekiq", "ActiveJob", "ApplicationJob"]
+/// Classes whose `new` leaves self alone in a block.
+const HOLDERS: [str; 6] = ["Hash", "Array", "Thread", "Set", "Fiber", "Enumerator"]
+/// Classes and modules that come with Ruby. A class of ours with the same name may be another program's.
+pub const LIBRARY: [str; 84] = [
+    "Array", "BasicObject", "BigDecimal", "Binding", "CSV", "Class", "Comparable", "Complex", "Data", "Date", "DateTime", "Delegator", "Dir", "ERB", "Encoding", "Enumerable", "Enumerator", "Exception", "Fiber", "File", "Float",
+    "Hash", "IO", "IPAddr", "Integer", "Kernel", "Logger", "Marshal", "MatchData", "Math", "Method", "Module", "Monitor", "Mutex", "Numeric", "Object", "OpenStruct", "OptionParser", "PStore", "Pathname", "Proc", "Process", "Queue", "Random", "Range",
+    "Rational", "Regexp", "Set", "SimpleDelegator", "Socket", "StandardError", "String", "StringIO", "Struct", "Symbol", "Tempfile", "Thread", "Time",
+    "Benchmark", "Bundler", "Digest", "Errno", "Etc", "FileUtils", "Forwardable", "GC", "Gem", "JSON", "Minitest", "Net", "ObjectSpace", "Open3", "OpenSSL", "Psych", "Ractor", "Rake", "RubyVM", "SecureRandom", "Signal", "Singleton", "Timeout", "URI", "YAML", "Zlib",
+]
+/// Parents that hold no class with a common name, by the first part of theirs.
+const TAME: [str; 18] = ["Object", "BasicObject", "StandardError", "RuntimeError", "ArgumentError", "Exception", "Struct", "ApplicationRecord", "ApplicationController", "ApplicationJob", "ApplicationMailer", "ActiveRecord", "ActionController", "ActiveJob", "ActionMailer", "ActiveModel", "ActiveSupport", "Sidekiq"]
+/// How jobs are queued. The second list takes a time first.
+const QUEUED: [str; 4] = ["perform_async", "perform_later", "perform_now", "perform_inline"]
+const DELAYED: [str; 2] = ["perform_in", "perform_at"]
+/// Words that look like a name but are none.
+pub const RESERVED: [str; 17] = ["self", "nil", "true", "false", "super", "yield", "return", "break", "next", "redo", "retry", "then", "in", "not", "alias", "undef", "__method__"]
+
+pub fn word(src: str, t: [bflog.lex.Token], i: u64) -> str { if i < t.len { src[t[i].start..t[i].end].clone() } else { "" } }
+pub fn code(t: [bflog.lex.Token], i: u64) -> u64 { if i < t.len { t[i].code } else { 0 } }
+/// Whether token `i` is a word that can name a method, a variable or a constant.
+pub fn is_name(src: str, t: [bflog.lex.Token], i: u64) -> bool {
+    if i >= t.len || (t[i].kind != bflog.lex.Kind.Name && t[i].kind != bflog.lex.Kind.Word) || t[i].code != 0 { return false }
+    let b = src.byte(t[i].start)
+    b != '@' && b != '$' && b != '\'' && b != '"'
+}
+
+/// Whether token `i` starts right after the one before it.
+fn joined(t: [bflog.lex.Token], i: u64) -> bool { i > 0 && i < t.len && t[i].start == t[i - 1].end }
+
+/// `a:` in a list of arguments or parameters.
+pub fn is_label(src: str, t: [bflog.lex.Token], i: u64) -> bool { is_name(src, t, i) && code(t, i + 1) == 58 && joined(t, i + 1) }
+
+/// `=`, `+=`, `||=`
+pub fn sets(c: u64) -> bool { (c & 255) == 61 && c != 0x3D3D && c != 0x213D && c != 0x213D3D && c != 0x3C3D && c != 0x3E3D && c != 0x3D3D3D }
+
+/// The part of a string after the code in it.
+fn resumes(src: str, t: [bflog.lex.Token], i: u64) -> bool { t[i].kind == bflog.lex.Kind.Text && src.byte(t[i].start) == '}' }
+
+/// `b` in `:b`, `"b"` and `b`, or an empty string.
+pub fn named(src: str, t: [bflog.lex.Token], i: u64) -> str {
+    let w = word(src, t, i)
+    if t[i].kind != bflog.lex.Kind.Text { return if is_name(src, t, i) { w } else { "" } }
+    if w.len() > 1 && w.byte(0) == ':' && w.byte(1) != '"' { return w[1..w.len()].clone() }
+    if w.len() > 2 && (w.byte(0) == '"' || w.byte(0) == '\'') { return w[1..w.len() - 1].clone() }
+    ""
+}
+
+/// The last part of `A::B`.
+fn own(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != ':' { i -= 1 }
+    path[i..path.len()].clone()
+}
+
+/// The token after the one at `i`, or after what it opens. A string with code in it leads to its next part.
+pub fn after(mate: [u64], i: u64) -> u64 {
+    let m = mate[i]
+    if m == NONE || m < i { i + 1 } else if mate[m] == i { m + 1 } else { m }
+}
+
+/// The commas between `from` and `to`, outside brackets, and `to`.
+pub fn cuts(t: [bflog.lex.Token], mate: [u64], from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let j = from
+    while j < to { if t[j].code == 44 { out.push(j) }; j = after(mate, j) }
+    out.push(to)
+    out
+}
+
+fn anything() -> Takes { Takes { low: 0, high: ANY, keys: [], needed: [], open: true } }
+
+/// Whether token `i` belongs to an expression without statements.
+fn plain(t: [bflog.lex.Token], i: u64) -> bool {
+    let k = t[i].kind
+    k == bflog.lex.Kind.Name || k == bflog.lex.Kind.Word || k == bflog.lex.Kind.Number || k == bflog.lex.Kind.Text || k == bflog.lex.Kind.Op
+}
+
+/// The parameters in `from..to`.
+fn takes(src: str, t: [bflog.lex.Token], mate: [u64], from: u64, to: u64) -> Takes {
+    let out = Takes { low: 0, high: 0, keys: [], needed: [], open: false }
+    for i in from..to { if !plain(t, i) { return anything() } }
+    let s = from
+    for e in cuts(t, mate, from, to) {
+        let i = s
+        s = e + 1
+        if i >= e || code(t, i) == 38 { continue }
+        let c = code(t, i)
+        if word(src, t, i) == "..." { out.high = ANY; out.open = true; continue }
+        if c == 42 { out.high = ANY; continue }
+        if c == 0x2A2A { out.open = true; continue }
+        if is_label(src, t, i) {
+            out.keys.push(word(src, t, i))
+            if i + 2 == e { out.needed.push(word(src, t, i)) }
+            continue
+        }
+        if code(t, i + 1) != 61 || i + 1 >= e { out.low += 1 }
+        if out.high < ANY { out.high += 1 }
+    }
+    out
+}
+
+/// Whether the tokens at `i - 1` and `i` are two values side by side, as in `a b`.
+fn side_by_side(src: str, t: [bflog.lex.Token], i: u64) -> bool {
+    let p = t[i - 1]
+    let value = is_name(src, t, i) || t[i].kind == bflog.lex.Kind.Number || (t[i].kind == bflog.lex.Kind.Text && !resumes(src, t, i))
+    value && (p.kind == bflog.lex.Kind.Name || p.kind == bflog.lex.Kind.Word || p.kind == bflog.lex.Kind.Number || p.kind == bflog.lex.Kind.Text || p.code == 41 || p.code == 93 || p.code == 125)
+}
+
+/// Whether the token at `i`, after a name, may start its argument or be an operator: `a [1]`, `a -1`, `a *b`, `a &b`, `a ::B`, `a ! b` and `a ?b`.
+fn either(src: str, t: [bflog.lex.Token], i: u64) -> bool {
+    let c = code(t, i)
+    let sign = c == 45 || c == 43 || c == 42 || c == 0x2A2A || c == 38 || c == 0x3A3A || c == 126 || c == 63 || c == 0x3C3C
+    is_name(src, t, i - 1) && !joined(t, i) && (c == 91 || (c == 33 && code(t, i + 1) != 126) || (sign && joined(t, i + 1)))
+}
+
+/// Whether token `i` starts the text of a heredoc with code in it, which ends the line before.
+fn is_body(t: [bflog.lex.Token], i: u64) -> bool { i > 0 && t[i].kind == bflog.lex.Kind.Text && !t[i].first && t[i].line > t[i - 1].last }
+
+/// The arguments in `from..to`, if they can be counted.
+fn passes(src: str, t: [bflog.lex.Token], mate: [u64], from: u64, to: u64) -> Option<Passes> {
+    let out = Passes { count: 0, keys: [] }
+    let s = from
+    for e in cuts(t, mate, from, to) {
+        let i = s
+        s = e + 1
+        if i >= e || code(t, i) == 38 { continue }
+        if code(t, i) == 42 || code(t, i) == 0x2A2A || word(src, t, i) == "..." { return .None }
+        let label = is_label(src, t, i)
+        let arrow = false
+        let j = i
+        while j < e {
+            // `f a, b` takes what follows, and so does `-> a, b { }`.
+            if j > i && (side_by_side(src, t, j) || (either(src, t, j) && !bflog.lex.one_of(RESERVED, word(src, t, j - 1)))) { return .None }
+            if !plain(t, j) { return .None }
+            if t[j].code == BACKSLASH || (t[j].code == bflog.lex.THIN_ARROW && is_name(src, t, j + 1)) { return .None }
+            if t[j].code == bflog.lex.FAT_ARROW { arrow = true }
+            j = after(mate, j)
+        }
+        if label { out.keys.push(word(src, t, i)); continue }
+        // `'a': 1`
+        if t[i].kind == bflog.lex.Kind.Text && code(t, i + 1) == 58 && joined(t, i + 1) { return .None }
+        if arrow {
+            let key = named(src, t, i)
+            if code(t, i + 1) != bflog.lex.FAT_ARROW || src.byte(t[i].start) != ':' || key.len() == 0 { return .None }
+            out.keys.push(move key)
+            continue
+        }
+        out.count += 1
+    }
+    .Some(move out)
+}
+
+/// The end of the arguments of a call without parentheses, from `i`. `None` if they hold a statement.
+fn command_end(src: str, t: [bflog.lex.Token], mate: [u64], i: u64) -> Option<u64> {
+    let j = i
+    let from = i
+    while j < t.len {
+        let x = t[j]
+        let k = x.kind
+        let p = t[j - 1]
+        let open = p.kind == bflog.lex.Kind.Op && p.code != 41 && p.code != 93 && p.code != 125
+        if j > i && !open && is_body(t, j) { return .Some(j) }
+        if j > i && x.first && !open && x.code != 46 && x.code != bflog.lex.SAFE_DOT { return .Some(j) }
+        if x.code == 59 || x.code == 41 || x.code == 93 || x.code == 125 || (resumes(src, t, j) && mate[from] != j) { return .Some(j) }
+        if k == bflog.lex.Kind.If || k == bflog.lex.Kind.Loop { return if j > i && !open { .Some(j) } else { .None } }
+        if k == bflog.lex.Kind.Switch || k == bflog.lex.Kind.Try || k == bflog.lex.Kind.Class || k == bflog.lex.Kind.Fn { return .None }
+        if !plain(t, j) { return .Some(j) }
+        if k == bflog.lex.Kind.Word && bflog.lex.one_of(["then", "in"], word(src, t, j)) { return .Some(j) }
+        from = j
+        j = after(mate, j)
+    }
+    .Some(t.len)
+}
+
+/// What the call of the method named at token `n` passes. `None` if that is unclear, or if it is no call.
+fn arguments(src: str, t: [bflog.lex.Token], mate: [u64], n: u64) -> Option<Passes> {
+    let none = Passes { count: 0, keys: [] }
+    let i = n + 1
+    if i >= t.len || t[i].first || is_body(t, i) { return .Some(move none) }
+    let x = t[i]
+    let spaced = !joined(t, i)
+    if x.code == 40 { return if spaced || mate[i] == NONE { .None } else { passes(src, t, mate, i + 1, mate[i]) } }
+    if sets(x.code) || x.code == BACKSLASH || is_label(src, t, n) { return .None }
+    let tight = joined(t, i + 1)
+    let value = (is_name(src, t, i) && (is_label(src, t, i) || !bflog.lex.one_of(["then", "in"], word(src, t, i)))) || x.kind == bflog.lex.Kind.Number || (x.kind == bflog.lex.Kind.Text && !resumes(src, t, i)) || (x.code == 33 && tight && code(t, i + 1) != 126) || x.code == bflog.lex.THIN_ARROW
+    if value {
+        let .Some(to) = command_end(src, t, mate, i) else { return .None }
+        return passes(src, t, mate, i, to)
+    }
+    if x.kind == bflog.lex.Kind.Name || x.kind == bflog.lex.Kind.Word { return if is_name(src, t, i) { .Some(move none) } else { .None } }
+    if x.kind == bflog.lex.Kind.Switch || x.kind == bflog.lex.Kind.Try || x.kind == bflog.lex.Kind.Fn || x.kind == bflog.lex.Kind.Class { return .None }
+    if either(src, t, i) { return .None }
+    .Some(move none)
+}
+
+fn bind(mut out: Map<u64, Vec<u64>>, name: u64, i: u64) {
+    let places: Vec<u64> = out.remove(name) ?? []
+    places.push(i)
+    out.insert(name, move places)
+}
+
+/// Binds the names in the string at token `i` that a regex gives to its groups: `(?<a>.)`.
+fn groups(mut out: Map<u64, Vec<u64>>, src: str, t: [bflog.lex.Token], i: u64) {
+    let d: [u8] = src
+    let j = t[i].start
+    while j + 3 < t[i].end {
+        if d[j] != '(' || d[j + 1] != '?' || d[j + 2] != '<' { j += 1; continue }
+        let from = j + 3
+        j = from
+        while j < t[i].end && d[j] != '>' { j += 1 }
+        bind(mut out, bflog.lex.hash(d[from..j]), i)
+    }
+}
+
+/// The names set by the `=` at token `i`, from the last to the first, and whether there are several: `a, (@b, *c.d) = e`.
+pub fn assigned(src: str, t: [bflog.lex.Token], mate: [u64], i: u64) -> (Vec<u64>, bool) {
+    let names: Vec<u64> = []
+    let several = false
+    let j = i
+    while j > 0 && (j == i || !t[j].first || t[j - 1].code == 44) {
+        let p = t[j - 1]
+        if p.code == 93 && mate[j - 1] != NONE { j = mate[j - 1]; continue }
+        let name = (p.kind == bflog.lex.Kind.Name || p.kind == bflog.lex.Kind.Word) && p.code == 0
+        if !name && p.code != 44 && p.code != 42 && p.code != 40 && p.code != 41 && p.code != 46 && p.code != bflog.lex.SAFE_DOT { break }
+        j -= 1
+        if p.code == 44 { several = true }
+        if !name { continue }
+        names.push(j)
+        if j > 0 && (t[j - 1].kind == bflog.lex.Kind.Name || t[j - 1].kind == bflog.lex.Kind.Word) { break }
+    }
+    (move names, several)
+}
+
+/// The end of the pattern that starts at `i`, as far as its brackets go: `A::B(c, d)`, `[a, b]`, `a`.
+fn pattern_end(src: str, t: [bflog.lex.Token], mate: [u64], i: u64) -> u64 {
+    let j = i
+    while (is_name(src, t, j) && bflog.lex.is_upper(src.byte(t[j].start))) || code(t, j) == 0x3A3A { j += 1 }
+    if j < t.len && mate[j] != NONE && mate[j] > j { mate[j] } else { std.num.max(j, i + 1) }
+}
+
+/// Where each word may become a local variable, by the hash of the word, and the tokens that are set together with others. Too many are better than one too few.
+fn variables(src: str, t: [bflog.lex.Token], mate: [u64]) -> (Map<u64, Vec<u64>>, Map<u64, bool>) {
+    let out: Map<u64, Vec<u64>> = Map.new()
+    let together: Map<u64, bool> = Map.new()
+    let seen: u64 = 0
+    for i in 0..t.len {
+        let c = t[i].code
+        if t[i].kind == bflog.lex.Kind.Text { groups(mut out, src, t, i) }
+        if sets(c) {
+            let (names, several) = assigned(src, t, mate, i)
+            for j in names { if is_name(src, t, j) { bind(mut out, t[j].text, j) }; if several { together.insert(j, true) } }
+        }
+        // `{ |a, (b, c)|`
+        if c == 124 && i > 0 && (t[i - 1].code == 123 || t[i - 1].kind == bflog.lex.Kind.Do) {
+            let j = i + 1
+            while j < t.len && t[j].code != 124 { if is_name(src, t, j) { bind(mut out, t[j].text, j) }; j += 1 }
+        }
+        // `rescue A => b`, `c => { b: }`
+        if c == bflog.lex.FAT_ARROW && i + 1 < t.len {
+            let to = pattern_end(src, t, mate, i + 1)
+            for j in std.num.max(i + 1, seen)..std.num.min(to, t.len) { if is_name(src, t, j) { bind(mut out, t[j].text, j) } }
+            seen = std.num.max(seen, to)
+        }
+        // `for a in b`, `in { a: }`, `in [a, b]`
+        let w = word(src, t, i)
+        if (w == "in" || w == "for") && !is_label(src, t, i) && i + 1 < t.len {
+            let shut = pattern_end(src, t, mate, i + 1) - 1
+            let j = std.num.max(i + 1, seen)
+            while j < t.len && (j <= shut || !(t[j].first && t[j - 1].code != 44 && t[j - 1].code != 124)) { if is_name(src, t, j) { bind(mut out, t[j].text, j) }; j += 1 }
+            seen = j
+        }
+        if t[i].kind == bflog.lex.Kind.Fn || c == bflog.lex.THIN_ARROW {
+            let lambda = c == bflog.lex.THIN_ARROW
+            let from = if lambda { i + 1 } else { header(src, t, i).1 }
+            for j in from..parameters_end(t, mate, from, lambda) { if is_name(src, t, j) { bind(mut out, t[j].text, j) } }
+        }
+    }
+    (move out, move together)
+}
+
+/// The name token of the `def` at `i`, and the token after the name.
+pub fn header(src: str, t: [bflog.lex.Token], i: u64) -> (u64, u64) {
+    let n = i + 1
+    while code(t, n + 1) == 46 { n += 2 }
+    let next = bflog.scan.after_name(src, t, n)
+    if next == n + 1 && code(t, next) == 61 && joined(t, next) { next += 1 }
+    (n, next)
+}
+
+/// The end of the parameters that start at `i`, with or without parentheses.
+pub fn parameters_end(t: [bflog.lex.Token], mate: [u64], i: u64, lambda: bool) -> u64 {
+    if i >= t.len || t[i].first || t[i].code == 61 || t[i].code == 59 { return i }
+    if t[i].code == 40 { return if mate[i] == NONE { i } else { mate[i] } }
+    let j = i
+    while j < t.len && t[j].code != 59 && !(lambda && (t[j].code == 123 || t[j].kind == bflog.lex.Kind.Do)) && !(t[j].first && t[j - 1].code != 44) { j = after(mate, j) }
+    std.num.min(j, t.len)
+}
+
+fn scope_at(scopes: [Scope], at: u64, i: u64) -> u64 {
+    let k = at
+    while k != 0 && i > scopes[k].to { k = scopes[k].up }
+    k
+}
+
+/// The name of the method that the block `e` is passed to, or `NONE`.
+fn taker(src: str, t: [bflog.lex.Token], mate: [u64], e: bflog.params.Extent) -> u64 {
+    if e.body == 0 { return NONE }
+    // `a b.c do`: the block goes to `a`.
+    if t[e.body].kind == bflog.lex.Kind.Do {
+        let j = e.start
+        while j + 1 < e.body {
+            if is_name(src, t, j) && !bflog.lex.one_of(RESERVED, word(src, t, j)) && side_by_side(src, t, j + 1) { return j }
+            j = after(mate, j)
+        }
+    }
+    let j = e.body - 1
+    if t[j].code == 41 && mate[j] != NONE && mate[j] > 0 { j = mate[j] - 1 }
+    if is_name(src, t, j) { j } else { NONE }
+}
+
+/// Whether token `n` is the `new` of a class that leaves self alone in its block.
+fn holds(src: str, t: [bflog.lex.Token], n: u64) -> bool { n != NONE && n > 1 && word(src, t, n) == "new" && bflog.lex.one_of(HOLDERS, word(src, t, n - 2)) }
+
+/// Whether the `def` at `i` is for another object than self: `def a.b`.
+fn foreign(src: str, t: [bflog.lex.Token], i: u64, around: Scope) -> bool {
+    code(t, i + 2) == 46 && word(src, t, i + 1) != "self" && (around.path.len() == 0 || word(src, t, i + 1) != own(around.path))
+}
+
+/// The scope that opens at token `i` inside `up`: a class, a method or a block.
+fn enter(src: str, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang, id: u64, around: Scope, up: u64, e: bflog.params.Extent) -> Scope {
+    let i = e.body
+    let path = around.path.clone()
+    if t[i].kind == bflog.lex.Kind.Class {
+        if code(t, i + 1) == 0x3C3C { return Scope { owner: if word(src, t, i + 2) == "self" { around.owner.clone() } else { "$id:$i" }, path: move path, up, from: i, to: e.end, me: .Shared } }
+        let c = bflog.unused.class_at(src, t, mate, l, i)
+        // `class A::B` in a module: A may be elsewhere.
+        let full = if path.len() == 0 { c.name.clone() } else if c.name.contains(":") { "$id:$i" } else { "$path::${c.name}" }
+        return Scope { owner: full.clone(), path: move full, up, from: i, to: e.end, me: .Class }
+    }
+    if t[i].kind == bflog.lex.Kind.Fn {
+        let single = around.me == Me.Shared || code(t, i + 2) == 46
+        // In a block that may have another self, it belongs to that.
+        let owner = if around.taker.len() > 0 || foreign(src, t, i, around) { "$id:${around.from}" } else { around.owner.clone() }
+        return Scope { owner: move owner, path: move path, up, from: i, to: e.end, me: if single { .Single } else { .Instance } }
+    }
+    if around.me == Me.Instance || around.me == Me.Single {
+        let n = taker(src, t, mate, e)
+        return Scope { owner: around.owner.clone(), path: move path, up, from: i, to: e.end, me: around.me, method: around.method, taker: if n == NONE { "->" } else { word(src, t, n) }, on: if n == NONE { .None } else { receiver(src, t, mate, n) } }
+    }
+    // A concern adds what is in it to each class that includes it, not to itself.
+    if around.me == Me.Class { let n = taker(src, t, mate, e); if n != NONE && word(src, t, n) == "class_methods" { return Scope { owner: "${around.owner}::${own(around.owner)}ClassMethods", path: move path, up, from: i, to: e.end, me: .Shared } } }
+    Scope { owner: "$id:$i", path: move path, up, from: i, to: e.end, me: .Unknown }
+}
+
+/// The constant that ends at token `i`, as it is written.
+fn constant(src: str, t: [bflog.lex.Token], i: u64) -> str {
+    if !is_name(src, t, i) || !bflog.lex.is_upper(src.byte(t[i].start)) { return "" }
+    let j = i
+    while j > 1 && t[j - 1].code == 0x3A3A && joined(t, j) && is_name(src, t, j - 2) && bflog.lex.is_upper(src.byte(t[j - 2].start)) { j -= 2 }
+    if j > 0 && t[j - 1].code == 0x3A3A && !(j > 1 && joined(t, j - 1) && (is_name(src, t, j - 2) || t[j - 2].code == 41)) { j -= 1 }
+    else if j > 0 && (t[j - 1].code == 46 || t[j - 1].code == bflog.lex.SAFE_DOT || t[j - 1].code == 0x3A3A) { return "" }
+    src[t[j].start..t[i].end].clone()
+}
+
+/// What the method named at token `n` is called on: `Some("")` for self, a constant, or `None`.
+fn receiver(src: str, t: [bflog.lex.Token], mate: [u64], n: u64) -> Option<str> {
+    if n == 0 { return .Some("") }
+    let p = t[n - 1]
+    let w = word(src, t, n)
+    // `a ?b` may pass the letter b.
+    if p.code == 63 && joined(t, n) && !joined(t, n - 1) { return .None }
+    if p.code == 46 || p.code == bflog.lex.SAFE_DOT {
+        if n < 2 { return .None }
+        if word(src, t, n - 2) == "self" { return if n > 2 && (t[n - 3].kind == bflog.lex.Kind.Fn || t[n - 3].code == 46) { .None } else { .Some("") } }
+        if n > 2 && t[n - 3].kind == bflog.lex.Kind.Fn { return .None }
+        let r = n - 2
+        // `A.set(wait: 1).perform_later`
+        if t[r].code == 41 && w.starts_with("perform_") && mate[r] != NONE && mate[r] > 2 && word(src, t, mate[r] - 1) == "set" && t[mate[r] - 2].code == 46 { r = mate[r] - 3 }
+        let c = constant(src, t, r)
+        return if c.len() > 0 { .Some(move c) } else { .None }
+    }
+    if p.code == 0x3A3A || p.kind == bflog.lex.Kind.Fn || bflog.lex.is_upper(src.byte(t[n].start)) || bflog.lex.one_of(RESERVED, w) { return .None }
+    if bflog.lex.one_of(["alias", "undef", "defined?"], word(src, t, n - 1)) || (n > 1 && word(src, t, n - 2) == "alias") { return .None }
+    .Some("")
+}
+
+/// Whether one of `places` is in the method around token `i`, or in the file if there is none.
+fn is_variable(places: [u64], scopes: [Scope], at: u64) -> bool {
+    let k = at
+    while scopes[k].taker.len() > 0 { k = scopes[k].up }
+    let s: view Scope = scopes[k]
+    if s.me != Me.Instance && s.me != Me.Single { return places.len > 0 }
+    for p in places { if s.from <= p && p <= s.to { return true } }
+    false
+}
+
+/// Whether the call at token `i` is expected to fail: `ArgumentError` is close, and not because it is raised there.
+fn expected(src: str, t: [bflog.lex.Token], i: u64) -> bool {
+    let from = if i > 15 { i - 15 } else { 0 }
+    for j in from..std.num.min(i + 15, t.len) {
+        if word(src, t, j) != "ArgumentError" { continue }
+        let before = if j > 1 && t[j - 1].code == 40 { word(src, t, j - 2) } else if j > 0 { word(src, t, j - 1) } else { "" }
+        if before != "raise" && before != "fail" { return true }
+    }
+    false
+}
+
+/// The class that the method named at token `i` changes: `A` in `A.prepend(B)`, `A.singleton_class.prepend(B)` and `A.send(:prepend, B)`.
+fn subject(src: str, t: [bflog.lex.Token], i: u64, around: Scope) -> str {
+    let j = i
+    if j > 1 && t[j].kind == bflog.lex.Kind.Text && (t[j - 1].code == 40 || !joined(t, j)) { j = if t[j - 1].code == 40 { j - 2 } else { j - 1 } }
+    if j > 1 && t[j - 1].code == 46 && word(src, t, j - 2) == "singleton_class" { j -= 2 }
+    if j < 2 || t[j - 1].code != 46 { return own(around.path) }
+    own(constant(src, t, j - 2))
+}
+
+/// The constants from token `i` to the end of its line.
+fn constants(src: str, t: [bflog.lex.Token], i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let j = i
+    while j < t.len && !(t[j].first && t[j - 1].code != 44) {
+        if is_name(src, t, j) && bflog.lex.is_upper(src.byte(t[j].start)) && code(t, j + 1) != 0x3A3A { out.push(word(src, t, j)) }
+        j += 1
+    }
+    out
+}
+
+/// The end of what `defined?` at token `i` asks about.
+fn asked(t: [bflog.lex.Token], mate: [u64], i: u64) -> u64 {
+    if code(t, i + 1) == 40 && mate[i + 1] != NONE { return mate[i + 1] }
+    let j = i + 1
+    while j < t.len && !t[j].first && plain(t, j) && t[j].code != 59 && t[j].code != 41 && t[j].code != 125 && t[j].code != bflog.lex.AND && t[j].code != bflog.lex.OR && t[j].code != 63 { j = after(mate, j) }
+    j
+}
+
+/// The name of the method that gets `&a`, whose `&` is at token `i`.
+fn receives(src: str, t: [bflog.lex.Token], mate: [u64], i: u64) -> str {
+    let j = i - 1
+    while j > 0 && t[j].code != 40 && !t[j].first { j = if mate[j] != NONE && mate[j] < j && mate[j] > 0 { mate[j] - 1 } else { j - 1 } }
+    if t[j].code == 40 && j > 0 { return word(src, t, j - 1) }
+    if is_name(src, t, i - 1) { word(src, t, i - 1) } else { "" }
+}
+
+/// Whether the method with its body in `from..to` runs its block, named `block`, and whether that may get another self.
+fn block_use(src: str, t: [bflog.lex.Token], mate: [u64], from: u64, to: u64, block: str) -> (bool, bool) {
+    let yields = false
+    for j in from..to {
+        let w = word(src, t, j)
+        let p = t[j - 1]
+        if t[j].code == 38 && (code(t, j + 1) == 41 || joined(t, j + 1)) && (p.code == 40 || p.code == 44 || (is_name(src, t, j - 1) && !joined(t, j))) {
+            if !bflog.lex.one_of(KEEPS, receives(src, t, mate, j)) { return (true, true) }
+            yields = true
+        }
+        if !is_name(src, t, j) || is_label(src, t, j) { continue }
+        if w == "yield" { yields = true }
+        if w == "super" || bflog.lex.one_of(ELSEWHERE, w) { return (true, true) }
+        if block.len() == 0 || w != block || p.code == 38 || p.code == 46 { continue }
+        let next = code(t, j + 1)
+        if next == 46 || next == bflog.lex.SAFE_DOT {
+            if word(src, t, j + 2) == "call" || code(t, j + 2) == 40 { yields = true } else if !bflog.lex.one_of(["nil?", "arity", "present?", "blank?", "parameters"], word(src, t, j + 2)) { return (true, true) }
+            continue
+        }
+        if next == 91 { yields = true; continue }
+        if p.kind != bflog.lex.Kind.If && p.code != 33 && p.code != bflog.lex.AND && p.code != bflog.lex.OR && next != bflog.lex.AND && next != bflog.lex.OR && next != 63 { return (true, true) }
+    }
+    (yields, false)
+}
+
+/// Notes what the word `w` at token `i` may do to the methods of a class.
+fn note(mut out: Part, src: str, t: [bflog.lex.Token], mate: [u64], i: u64, at: u64, w: str) {
+    let testing = out.testing
+    let me = out.scopes[at].me
+    let owner = out.scopes[at].owner.clone()
+    let symbol = t[i].kind == bflog.lex.Kind.Text
+    if !symbol && is_label(src, t, i) { return }
+    let mixes = w == "include" || w == "extend" || w == "prepend"
+    if mixes && i > 0 {
+        // In a block in a method, self may be any class. So may an object that includes it into all.
+        let to = if out.scopes[at].taker.len() > 0 && t[i - 1].code != 46 { "" } else { subject(src, t, i, out.scopes[at]) }
+        if bflog.lex.one_of(["Object", "Kernel", "BasicObject", "Module", "Class"], to) { to = "" }
+        // `def self.included(base) = base.extend(B)`: all that include this module get it. Any other object may be of any class.
+        let k = out.scopes[at].method
+        let outside = t[i - 1].code == 46 || symbol
+        let hook = k != NONE && out.scopes[at].taker.len() == 0 && bflog.lex.one_of(["included", "extended", "inherited", "prepended", "append_features"], method_name(out.methods[k].key))
+        let from = if to.len() > 0 { move to } else if hook { own(out.scopes[at].path) } else { "" }
+        for c in constants(src, t, i + 1) {
+            if from.len() == 0 { out.loose.push(c.clone()); out.wild.push(c.clone()); continue }
+            if w == "prepend" { out.patches.push((from.clone(), c.clone())); out.heirs.push((from.clone(), c.clone())); continue }
+            out.heirs.push((c.clone(), from.clone()))
+            out.parents.push((from.clone(), c.clone()))
+            if outside { out.parents.push(("+$from", c.clone())) }
+            // `A.class_eval do include B end`
+            if me == Me.Unknown { out.heirs.push((c.clone(), own(owner))); out.parents.push((own(owner), c.clone())) }
+        }
+    }
+    if symbol && mixes { return }
+    if symbol {
+        // `A.send(:define_method, :b)`
+        let j = i + 2
+        if j < t.len && t[j].kind != bflog.lex.Kind.Text { out.wild.push(subject(src, t, i, out.scopes[at])) }
+        while j < t.len && !t[j].first && t[j].code != 41 { let name = named(src, t, j); if name.len() > 0 { out.replaced.push(move name) }; j += 1 }
+        return
+    }
+    if testing && bflog.lex.one_of(STUBS, w) {
+        let j = i + 1
+        while j < t.len && !(t[j].first && t[j - 1].code != 44) {
+            let name = own(named(src, t, j))
+            if name.len() > 0 && (t[j].kind == bflog.lex.Kind.Text || is_label(src, t, j)) { out.stubbed.push(move name) }
+            j += 1
+        }
+    }
+    let first = if code(t, i + 1) == 40 { i + 2 } else { i + 1 }
+    if first < t.len && bflog.lex.one_of(["const_set", "autoload"], w) { out.hidden.push(named(src, t, first)) }
+    let defines = bflog.lex.one_of(DEFINERS, w)
+    let made = bflog.lex.one_of(["define_method", "define_singleton_method", "alias_method", "class_eval", "module_eval"], w)
+    // `define_method(name)`, `class_eval "def ..."`
+    if made && first < t.len && t[first].code != 123 && t[first].kind != bflog.lex.Kind.Do && (w.ends_with("eval") || named(src, t, first).len() == 0 || t[first].kind != bflog.lex.Kind.Text || word(src, t, first).contains("#{")) { out.wild.push(subject(src, t, i, out.scopes[at])) }
+    // `field :a` in a class: what it is, only its library knows.
+    let command = !defines && !testing && (me == Me.Class || me == Me.Shared) && t[i].first && first < t.len && t[first].kind == bflog.lex.Kind.Text && src.byte(t[first].start) == ':'
+    let harmless = for h in HARMLESS { if w.starts_with(h) { break true } } else { false }
+    if !defines && !(command && !harmless) { return }
+    let j = i + 1
+    while j < t.len && !(t[j].first && t[j - 1].code != 44) {
+        let name = named(src, t, j)
+        if name.len() > 0 && (w == "alias" || t[j].kind == bflog.lex.Kind.Text) {
+            if defines { out.replaced.push(if me == Me.Class && bflog.lex.one_of(ATTRIBUTES, w) { "#$name" } else { move name }) } else { out.methods.push(Method { key: "$owner#$name", line: 0, takes: anything() }); out.methods.push(Method { key: "$owner.$name", line: 0, takes: anything() }) }
+        }
+        j = if t[j].code == 40 { j + 1 } else { after(mate, j) }
+    }
+}
+
+/// What the class at token `i` builds on: the first token, and the one after the constant there. The same if there is none.
+fn superclass(src: str, t: [bflog.lex.Token], mate: [u64], i: u64) -> (u64, u64) {
+    let j = i + 1
+    while is_name(src, t, j) || code(t, j) == 0x3A3A { j += 1; if j < t.len && t[j].first { return (j, j) } }
+    if code(t, j) != 60 { return (j, j) }
+    let from = j + 1
+    j = from
+    while j < t.len && !t[j].first && ((is_name(src, t, j) && (bflog.lex.is_upper(src.byte(t[j].start)) || j == from)) || code(t, j) == 0x3A3A) { j += 1 }
+    (from, j)
+}
+
+/// Notes the class, method or block that opens at token `e.body`.
+fn open(mut out: Part, src: str, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang, mixins: [bflog.scan.Inside], at: u64, e: bflog.params.Extent, move new: Scope) {
+    let i = e.body
+    if new.me == Me.Class {
+        out.classes.push(new.path.clone())
+        let c = bflog.unused.class_at(src, t, mate, l, i)
+        bflog.unused.mix_in(src, t, mixins, i, mut c)
+        for p in c.parents { out.heirs.push((own(p), own(c.name))); out.parents.push((own(c.name), p.clone())); out.parents.push(("::${new.path}", p.clone())) }
+        // A concern's `ClassMethods` are added to each class that includes it.
+        if own(c.name) == "ClassMethods" && out.scopes[at].path.len() > 0 { out.parents.push((own(out.scopes[at].path), own(c.name))) }
+        let (from, to) = superclass(src, t, mate, i)
+        // `class A < Data.define(:b)`: only a `Struct` is known to pass its arguments on.
+        if to > from && code(t, to) != 59 && to < t.len && !t[to].first && word(src, t, from) != "Struct" { out.methods.push(Method { key: "${new.path}.new", line: 0, takes: anything() }) }
+        // `class A < Class.new(B)`
+        if code(t, i + 2) == 60 { for p in constants(src, t, i + 3) { out.heirs.push((p.clone(), own(c.name))) } }
+    } else if t[i].kind == bflog.lex.Kind.Class {
+        // `class << A`
+        if word(src, t, i + 2) != "self" { for c in constants(src, t, i + 2) { out.heirs.push((c.clone(), "$i")); out.patches.push((c.clone(), "$i")) } }
+    } else if t[i].kind == bflog.lex.Kind.Fn {
+        let (n, next) = header(src, t, i)
+        // Cut off before the name.
+        if n >= t.len { out.scopes.push(move new); return }
+        let from = if code(t, next) == 40 { next + 1 } else { next }
+        let name = src[t[n].start..t[next - 1].end].clone()
+        let to = parameters_end(t, mate, next, false)
+        if foreign(src, t, i, out.scopes[at]) { out.replaced.push(name.clone()) }
+        let block = ""
+        for j in from..to { if t[j].code == 38 { block = word(src, t, j + 1) } }
+        let (yields, hands) = block_use(src, t, mate, std.num.max(to, next), std.num.min(e.end + 1, t.len), block)
+        new.method = out.methods.len()
+        out.methods.push(Method { key: "${new.owner}${if new.me == Me.Single { "." } else { "#" }}$name", line: t[i].line, takes: takes(src, t, mate, from, to), yields, hands })
+    } else {
+        // `Class.new(A) do`, `A.class_eval do`
+        let n = taker(src, t, mate, e)
+        let w = if n == NONE { "" } else { word(src, t, n) }
+        if w == "class_methods" && new.me == Me.Shared { out.parents.push((own(out.scopes[at].owner), own(new.owner))); out.heirs.push((own(new.owner), own(out.scopes[at].owner))) }
+        if w == "new" && n > 1 && bflog.lex.one_of(["Class", "Module"], word(src, t, n - 2)) {
+            let names = constants(src, t, n + 1)
+            for c in names { out.heirs.push((c.clone(), "$i")) }
+            // `Class.new(a)`, `Module.new`: these methods may end up in any class.
+            if names.len() == 0 && (code(t, n + 1) == 40 || word(src, t, n - 2) == "Module") { out.loose.push("$i") }
+        }
+        if bflog.lex.one_of(ELSEWHERE, w) {
+            let to: Vec<str> = if w == "refine" { constants(src, t, n + 1) } else { [] }
+            if w != "refine" { to.push(subject(src, t, n, out.scopes[at])) }
+            for c in to { out.heirs.push((c.clone(), "$i")); out.heirs.push(("$i", c.clone())); out.patches.push((c.clone(), "$i")) }
+        }
+    }
+    out.scopes.push(move new)
+}
+
+/// Everything in one Ruby file.
+fn read(src: str, l: bflog.lex.Lang, id: u64, path: str) -> Part {
+    let testing = bflog.unused.is_test(path)
+    let toks = bflog.lex.tokens(src, l)
+    let t = toks.view_of()
+    let mate_list = bflog.scan.mates(src, t, true)
+    let mate = mate_list.view_of()
+    let r = bflog.scan.scan(src, l, id, NONE)
+    let opens: Map<u64, bflog.params.Extent> = Map.new()
+    for e in r.extents { opens.insert(e.body, e) }
+    for e in r.blocks { if !holds(src, t, taker(src, t, mate, e)) { opens.insert(e.body, e) } }
+    for e in r.classes { opens.insert(e.body, e) }
+    let out = Part { testing, helper: testing && !path.ends_with("_test.rb") && !path.ends_with("_spec.rb"), scopes: [Scope { path: "", owner: "", up: 0, from: 0, to: NONE, me: .Unknown }], methods: [], calls: [], classes: [] }
+    let (vars, together) = variables(src, t, mate)
+    let at: u64 = 0
+    let quiet: u64 = 0
+    for i in 0..t.len {
+        at = scope_at(out.scopes.view_of(), at, i)
+        if opens.lookup(i) is .Some(e) {
+            let new = enter(src, t, mate, l, id, out.scopes[at], at, e)
+            open(mut out, src, t, mate, l, r.mixins.view_of(), at, e, move new)
+            at = out.scopes.len() - 1
+            // `class A < b(1)` calls the `b` around the class.
+            if t[i].kind == bflog.lex.Kind.Class { quiet = i + 1; while quiet < t.len && !t[quiet].first && t[quiet].code != 59 { quiet = after(mate, quiet) } }
+            continue
+        }
+        if t[i].kind == bflog.lex.Kind.Text && i > 1 && src.byte(t[i].start) == ':' {
+            let w = named(src, t, i)
+            if bflog.lex.one_of(["prepend", "include", "extend"], w) || (bflog.lex.one_of(DEFINERS, w) && (bflog.lex.one_of(SENDS, word(src, t, i - 1)) || bflog.lex.one_of(SENDS, word(src, t, i - 2)))) { note(mut out, src, t, mate, i, at, w) }
+        }
+        if !is_name(src, t, i) { continue }
+        let w = word(src, t, i)
+        if bflog.lex.is_upper(src.byte(t[i].start)) && (code(t, i + 1) == 61 || together.lookup(i) is .Some(_)) {
+            // `A = Struct.new(:b)` is a class too, and `B = A` another name for one.
+            if together.lookup(i) is .Some(_) || (i > 0 && t[i - 1].code == 0x3A3A) { out.hidden.push(w.clone()) } else {
+                // There may be a `class A` too, in another program.
+                out.classes.push(inside(out.scopes[at].path, w))
+                out.hidden.push("::${inside(out.scopes[at].path, w)}")
+                let same = constant_after(src, t, i + 2)
+                if same.len() > 0 { out.heirs.push((same.clone(), w.clone())); out.parents.push((w.clone(), move same)) }
+            }
+        }
+        note(mut out, src, t, mate, i, at, w)
+        if w == "defined?" { quiet = asked(t, mate, i) }
+        if i < quiet || together.lookup(i) is .Some(_) { continue }
+        let .Some(on) = receiver(src, t, mate, i) else { continue }
+        if on.len() == 0 {
+            let me = out.scopes[at].me
+            if me == Me.Unknown || me == Me.Shared || out.scopes[at].owner.len() == 0 { continue }
+            let bare = i == 0 || t[i - 1].code != 46
+            if bare && code(t, i + 1) != 40 { if vars.lookup(t[i].text) is .Some(places) { if is_variable(places.view_of(), out.scopes.view_of(), at) { continue } } }
+        }
+        let .Some(p) = arguments(src, t, mate, i) else { continue }
+        let queued = bflog.lex.one_of(QUEUED, w) || bflog.lex.one_of(DELAYED, w)
+        // A test may queue a job that never runs.
+        if expected(src, t, i) || (queued && testing) { continue }
+        out.calls.push(Call { scope: at, line: t[i].line, queued, on: move on, name: move w, passes: move p })
+    }
+    out
+}
+
+pub fn inside(path: str, name: str) -> str { if path.len() == 0 { name.clone() } else { "$path::$name" } }
+
+/// The last part of the constant that starts at token `i`, if that is all there is: `A::B`, not `A::B.c`.
+fn constant_after(src: str, t: [bflog.lex.Token], i: u64) -> str {
+    let j = i
+    while code(t, j + 1) == 0x3A3A { j += 2 }
+    if j < t.len && is_name(src, t, j) && bflog.lex.is_upper(src.byte(t[j].start)) && (j + 1 == t.len || t[j + 1].first || t[j + 1].code == 59) { word(src, t, j) } else { "" }
+}
+
+/// Every class of the repository, how many have each last name, and its methods by key, by the last name of their class, and by their own name.
+struct Known { classes: Map<str, bool>, same: Map<str, u64>, methods: Map<str, Vec<(u64, u64)>>, short: Map<str, Vec<(u64, u64)>>, bare: Map<str, Vec<(u64, u64)>>, heirs: Map<str, Vec<str>>, patches: Map<str, Vec<str>>, parents: Map<str, Vec<str>>, replaced: Map<str, bool>, wild: Map<str, bool>, loose: Map<str, bool>, hidden: Map<str, bool>, stubbed: Map<str, bool> }
+
+fn put<T>(mut m: Map<str, Vec<T>>, move key: str, move value: T) {
+    let list: Vec<T> = m.remove(key) ?? []
+    list.push(move value)
+    m.insert(move key, move list)
+}
+
+/// `c` in `A::B#c` and `A::B.c`.
+fn method_name(key: str) -> str {
+    for i in 0..key.len() { if key.byte(i) == '#' || key.byte(i) == '.' { return key[i + 1..key.len()].clone() } }
+    ""
+}
+
+fn know(parts: [Part]) -> Known {
+    let k = Known { classes: Map.new(), same: Map.new(), methods: Map.new(), short: Map.new(), bare: Map.new(), heirs: Map.new(), patches: Map.new(), parents: Map.new(), replaced: Map.new(), wild: Map.new(), loose: Map.new(), hidden: Map.new(), stubbed: Map.new() }
+    for f in 0..parts.len {
+        let p: view Part = parts[f]
+        for c in p.classes {
+            if k.classes.lookup(c) is .None { let n = k.same.lookup(own(c)) ?? 0; k.same.insert(own(c), n + 1) }
+            k.classes.insert(c.clone(), true)
+        }
+        for i in 0..p.methods.len() {
+            put(mut k.methods, p.methods[i].key.clone(), (f, i))
+            put(mut k.short, own(p.methods[i].key), (f, i))
+            if p.methods[i].line > 0 { put(mut k.bare, method_name(p.methods[i].key), (f, i)) }
+        }
+        for (parent, child) in p.heirs { put(mut k.heirs, parent.clone(), child.clone()) }
+        for (class, by) in p.patches { put(mut k.patches, class.clone(), by.clone()) }
+        for (child, parent) in p.parents { put(mut k.parents, child.clone(), parent.clone()) }
+        for w in p.replaced { k.replaced.insert(w.clone(), true) }
+        if p.helper { for w in p.stubbed { k.stubbed.insert(w.clone(), true) } }
+        for w in p.loose { k.loose.insert(w.clone(), true) }
+        for w in p.wild { k.wild.insert(w.clone(), true) }
+        for w in p.hidden { k.hidden.insert(w.clone(), true) }
+    }
+    // What a module adds to an object comes before the methods of its class.
+    for p in parts { for m in p.methods { if k.loose.lookup(own(m.key[0..m.key.len() - method_name(m.key).len() - 1])) is .Some(_) { k.replaced.insert(method_name(m.key), true) } } }
+    k
+}
+
+/// The scope whose class or namespace holds `name` as code in scope `at` sees it, and the full name.
+fn resolve(k: Known, scopes: [Scope], at: u64, name: str) -> Option<(u64, str)> {
+    if name.starts_with("::") { return if k.classes.lookup(name[2..name.len()]) is .Some(_) { .Some((at, name[2..name.len()].clone())) } else { .None } }
+    let first = first_of(name)
+    let i = at
+    while true {
+        let s: view Scope = scopes[i]
+        if s.me == Me.Class || i == 0 {
+            let full = inside(s.path, name)
+            if k.classes.lookup(full) is .Some(_) { return .Some((i, move full)) }
+            if k.classes.lookup(inside(s.path, first)) is .Some(_) { return .None }
+        }
+        if i == 0 { return .None }
+        i = s.up
+    }
+    .None
+}
+
+fn first_of(path: str) -> str { path[0..path.find("::") ?? path.len()].clone() }
+
+/// The last names of all that `next` leads to from `names`, with those themselves.
+fn reachable(next: Map<str, Vec<str>>, names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for n in names { seen.insert(n.clone(), true); out.push(n.clone()) }
+    let i: u64 = 0
+    while i < out.len() {
+        let from = out[i].clone()
+        if next.lookup(from) is .Some(list) { for x in list { let name = own(x); if seen.lookup(name) is .None { seen.insert(name.clone(), true); out.push(move name) } } }
+        i += 1
+    }
+    out
+}
+
+/// Whether the class with this full name has a parent `p` from a library: `HTTP::A` may be one for our only `A`.
+fn is_foreign(k: Known, class: str, p: str) -> bool {
+    let .Some(n) = k.same.lookup(own(p)) else { return true }
+    n == 1 && own(p) == own(class)
+}
+
+/// Whether the class with this full name builds on something from a library that may hold constants of its own.
+fn strange(k: Known, class: str) -> bool {
+    if bflog.lex.one_of(LIBRARY, class) { return true }
+    for x in reachable(k.parents, ["::$class"]) {
+        let .Some(list) = k.parents.lookup(x) else { continue }
+        for p in list { if is_foreign(k, if x.starts_with("::") { class.clone() } else { x.clone() }, p) && !bflog.lex.one_of(TAME, first_of(if p.starts_with("::") { p[2..p.len()].clone() } else { p.clone() })) { return true } }
+    }
+    false
+}
+
+/// The modules prepended to the class `full` or to what it builds on, by their last names.
+fn prepended(k: Known, full: str) -> Vec<str> {
+    let first: Vec<str> = []
+    for x in reachable(k.parents, ["::$full", own(full)]) { if k.patches.lookup(x) is .Some(list) { for p in list { first.push(p.clone()) } } }
+    reachable(k.patches, first.view_of())
+}
+
+/// Whether a method `name` of one of `classes` takes `p`.
+fn taken(k: Known, parts: [Part], classes: [str], name: str, p: Passes) -> bool {
+    for x in classes { for key in ["$x#$name", "$x.$name"] {
+        if k.short.lookup(key) is .Some(list) { for (g, i) in list { if misfit(p, parts[g].methods[i].takes).len() == 0 { return true } } }
+    } }
+    false
+}
+
+/// Whether the method that takes the block `s` runs it with the self it has. One on an object that may not be ours is only known by `KEEPS`.
+fn runs_as_is(k: Known, parts: [Part], s: Scope) -> bool {
+    let name: str = s.taker
+    let known = bflog.lex.one_of(KEEPS, name)
+    let ours = match s.on { .None => false, .Some(c) => c.len() == 0 || k.same.lookup(own(c)) is .Some(_) }
+    if !known && !ours { return false }
+    if !known && k.replaced.lookup(name) is .Some(_) { return false }
+    let .Some(list) = k.bare.lookup(name) else { return known }
+    for (g, i) in list { let m: view Method = parts[g].methods[i]; if m.hands || !(m.yields || known) { return false } }
+    true
+}
+
+/// Whether the class with this full name is a job of a known library.
+fn is_job(k: Known, class: str) -> bool {
+    for x in reachable(k.parents, ["::$class"]) { if k.parents.lookup(x) is .Some(list) { for p in list { if bflog.lex.one_of(JOBS, first_of(if p.starts_with("::") { p[2..p.len()].clone() } else { p.clone() })) { return true } } } }
+    false
+}
+
+/// Whether another file than those with `found` gives the class a parent from a library, so that only one of them may be in use.
+fn is_split(k: Known, parts: [Part], class: str, found: [(u64, u64)]) -> bool {
+    let .Some(list) = k.parents.lookup("::$class") else { return false }
+    for p in list {
+        if !is_foreign(k, class, p) { continue }
+        let together = for (g, _) in found { if (for (c, x) in parts[g].parents { if x == p && c == "::$class" { break true } } else { false }) { break true } } else { false }
+        if !together { return true }
+    }
+    false
+}
+
+/// Whether the call `c`, which passes `p`, may reach another method than the one `at` its class.
+fn doubtful(k: Known, parts: [Part], scopes: [Scope], c: Call, p: Passes, key: str) -> bool {
+    if c.on.len() == 0 {
+        let i = c.scope
+        while scopes[i].taker.len() > 0 {
+            if !runs_as_is(k, parts, scopes[i]) { return true }
+            i = scopes[i].up
+        }
+        let class = own(scopes[c.scope].owner)
+        let heirs = reachable(k.heirs, [class.clone()])
+        for x in heirs { if k.wild.lookup(x) is .Some(_) { return true } }
+        // What a class that builds on this one includes comes first too.
+        let others: Vec<str> = []
+        if heirs.len() > 1 { for x in reachable(k.parents, heirs.view_of()) { if x != class { others.push(x.clone()) } } }
+        // And what one of its parents prepends to it.
+        for x in prepended(k, scopes[c.scope].owner) { others.push(x.clone()) }
+        return taken(k, parts, others.view_of(), c.name, p)
+    }
+    let .Some((found, full)) = resolve(k, scopes, c.scope, c.on) else { return true }
+    let class = own(full)
+    if k.hidden.lookup(first_of(c.on)) is .Some(_) || k.hidden.lookup("::$full") is .Some(_) || bflog.lex.one_of(LIBRARY, full) { return true }
+    // Of all that is around the call, only the class has parents that Ruby looks in, and only before the top level.
+    if found == 0 && !c.on.starts_with("::") {
+        let i = c.scope
+        while i != 0 && scopes[i].me != Me.Class { i = scopes[i].up }
+        if i != 0 {
+            if (k.parents.lookup("::${scopes[i].path}") is .Some(_) || k.parents.lookup("+${own(scopes[i].path)}") is .Some(_)) && (k.same.lookup(first_of(c.on)) ?? 0) > 1 { return true }
+            if strange(k, scopes[i].path) { return true }
+        }
+    }
+    let name = method_name(key)
+    let patches = prepended(k, full)
+    if k.wild.lookup(class) is .Some(_) || (for x in patches { if k.wild.lookup(x) is .Some(_) { break true } } else { false }) { return true }
+    if taken(k, parts, patches.view_of(), name, p) { return true }
+    if name == c.name { return false }
+    if c.queued && !is_job(k, full) { return true }
+    if k.methods.lookup(key) is .Some(found) { if is_split(k, parts, full, found.view_of()) { return true } }
+    // A parent may have its own `new`, or its own way of queueing.
+    for x in reachable(k.parents, ["::$full"]) { for w in [c.name.clone(), if c.queued { "set" } else { c.name.clone() }, "method_missing"] {
+        if x.starts_with("::") { if k.methods.lookup("$full.$w") is .Some(_) { return true } }
+        else if k.short.lookup("$x.$w") is .Some(_) || k.short.lookup("$x#$w") is .Some(_) { return true }
+    } }
+    taken(k, parts, patches.view_of(), c.name, p)
+}
+
+/// Why `p` does not fit `m`, or an empty string.
+fn misfit(p: Passes, m: Takes) -> str {
+    // Without keywords of its own, a method gets them as one hash.
+    let hash = p.keys.len() > 0 && m.keys.len() == 0 && !m.open
+    let n = p.count + if hash { 1u64 } else { 0u64 }
+    if n < m.low || n > m.high { return "passes $n, takes ${if m.high == ANY { "at least ${m.low}" } else if m.low == m.high { "${m.low}" } else { "${m.low} to ${m.high}" }}" }
+    if hash { return "" }
+    for w in m.needed { if !bflog.lex.one_of(p.keys.view_of(), w) { return "leaves out $w:" } }
+    if !m.open { for w in p.keys { if !bflog.lex.one_of(m.keys.view_of(), w) { return "does not take $w:" } } }
+    ""
+}
+
+/// The key of the method that `c` calls and what reaches it.
+fn target(k: Known, scopes: [Scope], c: Call) -> Option<(str, Passes)> {
+    let p = Passes { count: c.passes.count, keys: c.passes.keys.clone() }
+    if c.on.len() == 0 {
+        let s: view Scope = scopes[c.scope]
+        return .Some(("${s.owner}${if s.me == Me.Instance { "#" } else { "." }}${c.name}", move p))
+    }
+    let .Some((_, class)) = resolve(k, scopes, c.scope, c.on) else { return .None }
+    let key = "$class.${c.name}"
+    if k.methods.lookup(key) is .Some(_) || !(c.name == "new" || c.queued) { return .Some((move key, move p)) }
+    if c.name == "new" { return .Some(("$class#initialize", move p)) }
+    if bflog.lex.one_of(DELAYED, c.name) { if p.count == 0 { return .None }; p.count -= 1 }
+    .Some(("$class#perform", move p))
+}
+
+/// Whether the test with the stubs `here`, or a helper of it, replaces the method that `c` calls, or its class.
+fn is_stubbed(k: Known, here: [str], c: Call) -> bool {
+    let class = own(c.on)
+    bflog.lex.one_of(here, c.name) || bflog.lex.one_of(here, class) || k.stubbed.lookup(c.name) is .Some(_) || k.stubbed.lookup(class) is .Some(_)
+}
+
+pub fn find(files: bflog.Files) -> Result needs { std.tasks.Tasks } {
+    // Files left out of the scores, such as generated ones, may define methods too.
+    let count = files.scored.len()
+    let out = Result { wrong: [], checked: 0 }
+    let sources: Vec<u64> = []
+    let known: Map<str, bool> = Map.new()
+    for s in files.scored { if s.lang.tongue == bflog.lex.RUBY { sources.push(s.id) } }
+    for i in 0..files.others.len() { if is_ruby(files.others[i].path) { sources.push(count + i); known.insert(files.others[i].path.clone(), true) } }
+    for p in files.skipped { if is_ruby(p) && known.lookup(p) is .None { out.skipped.push(p.clone()) } }
+    let lang = bflog.lex.lang_of("a.rb") ?? bflog.lex.Lang { tongue: bflog.lex.RUBY }
+    let parts = std.tasks.par_map_dynamic(sources.view_of(), 8, { id => if id < count { read(files.scored[id].text, lang, id, files.scored[id].path) } else { read(files.others[id - count].text, lang, id, files.others[id - count].path) } })
+    let k = know(parts.view_of())
+    for f in 0..parts.len() { for c in parts[f].calls {
+        if k.replaced.lookup(c.name) is .Some(_) { continue }
+        if parts[f].testing && is_stubbed(k, parts[f].stubbed.view_of(), c) { continue }
+        let .Some((key, p)) = target(k, parts[f].scopes.view_of(), c) else { continue }
+        let .Some(found) = k.methods.lookup(key) else { continue }
+        if key.ends_with("#${c.name}") && k.replaced.lookup("#${c.name}") is .Some(_) { continue }
+        out.checked += 1
+        let why = ""
+        let fits = for (g, i) in found { why = misfit(p, parts[g].methods[i].takes); if why.len() == 0 { break true } } else { false }
+        if fits || doubtful(k, parts.view_of(), parts[f].scopes.view_of(), c, p, key) { continue }
+        let (g, i) = found[0]
+        out.wrong.push(Wrong { path: path_of(files, sources[f]), line: c.line, call: if c.on.len() > 0 { "${c.on}.${c.name}" } else { c.name.clone() }, why: move why, target: "${path_of(files, sources[g])}:${parts[g].methods[i].line}" })
+    } }
+    out
+}
+
+pub fn is_ruby(path: str) -> bool { path.ends_with(".rb") || path.ends_with(".rake") }
+pub fn path_of(files: bflog.Files, id: u64) -> str { let n = files.scored.len(); if id < n { files.scored[id].path.clone() } else { files.others[id - n].path.clone() } }

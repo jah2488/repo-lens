@@ -1,0 +1,441 @@
+/// The blocks and statements of a Ruby file, from its tokens.
+namespace bflog.ruby
+
+const NONE: u64 = bflog.params.NONE
+
+@derive(Copy, Eq)
+pub enum What { Root, Class, Method, If, Loop, Case, Try, Do, Bracket }
+
+/// A block, or one arm of it: `if a` and its `else` are two arms of one block. `up` is the one around it.
+/// `open` is the token it starts with, `body` the first after its condition, and `to` the one after its last.
+/// `caught` is set for a block that rescues what a value of the wrong type raises.
+@derive(Copy)
+pub struct Region { pub up: u64, pub what: What, pub arm: bool, pub open: u64, pub body: u64, pub to: u64, pub caught: bool = false }
+
+/// A parameter that has a name.
+pub struct Name { pub name: str, pub keyword: bool }
+
+/// `parents` are the classes it builds on and `mixins` the modules it includes, as they are written. `within` are the classes around it, from the inside out, and `block` is its region.
+pub struct Class { pub name: str, pub module: bool, pub parents: Vec<str>, pub mixins: Vec<str>, pub within: Vec<str>, pub block: u64 }
+
+/// `class` is the full name of the class around it, `shared` is set if that is a module, and `own` if it is one of the class itself: `def self.a`. Its body is in `from..to`.
+pub struct Method { pub class: str, pub shared: bool, pub own: bool, pub name: str, pub area: u64, pub from: u64, pub to: u64, pub names: Vec<Name> }
+
+/// `place` is the innermost region of each token, and `opened` the one that each token opens.
+/// `gone` has the methods that never come back, as `Class|name`: `RAISES` or `ANSWERS`. `RETURNS` marks a method that may come back though its name says it answers.
+pub struct Code { pub src: str, pub t: Vec<bflog.lex.Token>, pub mate: Vec<u64>, pub regions: Vec<Region>, pub place: Vec<u64>, pub opened: Map<u64, u64>, pub shuts: Map<u64, u64>, pub methods: Vec<Method>, pub classes: Vec<Class>, pub gone: Map<str, u64> }
+
+pub const RAISES: u64 = 1
+pub const ANSWERS: u64 = 2
+pub const RETURNS: u64 = 4
+const ANSWERING: [str; 7] = ["head", "render", "redirect_to", "redirect_back", "respond_to", "send_file", "send_data"]
+
+/// Errors that a value of the wrong type may raise, and their parents.
+const RAISED: [str; 5] = ["StandardError", "NoMethodError", "TypeError", "NameError", "Exception"]
+
+pub fn Code.word(c: Code, i: u64) -> str { bflog.calls.word(c.src, c.t.view_of(), i) }
+pub fn Code.code(c: Code, i: u64) -> u64 { bflog.calls.code(c.t.view_of(), i) }
+pub fn Code.is_name(c: Code, i: u64) -> bool { bflog.calls.is_name(c.src, c.t.view_of(), i) }
+pub fn Code.is_label(c: Code, i: u64) -> bool { bflog.calls.is_label(c.src, c.t.view_of(), i) }
+pub fn Code.is_dot(c: Code, i: u64) -> bool { c.code(i) == 46 || c.code(i) == bflog.lex.SAFE_DOT }
+
+/// Whether the line that starts at token `i` belongs to the one before.
+fn goes_on(t: [bflog.lex.Token], i: u64) -> bool {
+    if i == 0 { return false }
+    let c = t[i].code
+    let p = t[i - 1]
+    if c == 46 || c == bflog.lex.SAFE_DOT || c == bflog.lex.AND || c == bflog.lex.OR { return true }
+    // `{ |a|` ends with an operator too.
+    if p.kind == bflog.lex.Kind.Logic { return true }
+    p.kind == bflog.lex.Kind.Op && p.code != 41 && p.code != 93 && p.code != 125 && p.code != 59 && p.code != 124 && p.code != 123
+}
+
+/// Whether the keyword at token `i` opens a block of its own, unlike the `if` of `a if b`.
+fn leads(src: str, t: [bflog.lex.Token], i: u64) -> bool {
+    if i == 0 || t[i].first { return true }
+    let p = t[i - 1]
+    if p.kind == bflog.lex.Kind.Op { return p.code != 41 && p.code != 93 && p.code != 125 }
+    p.kind == bflog.lex.Kind.Else || p.kind == bflog.lex.Kind.Do || p.kind == bflog.lex.Kind.Logic || p.kind == bflog.lex.Kind.Try || (p.kind == bflog.lex.Kind.Word && bflog.lex.one_of(["then", "not"], src[p.start..p.end]))
+}
+
+/// The end of `def a = b`, whose `b` starts at token `i`.
+fn endless(t: [bflog.lex.Token], mate: [u64], i: u64) -> u64 {
+    let j = i
+    while j < t.len {
+        let c = t[j].code
+        if c == 59 || c == 41 || c == 93 || c == 125 || t[j].kind == bflog.lex.Kind.End || (j > i && t[j].first && !goes_on(t, j)) { return j }
+        j = bflog.calls.after(mate, j)
+    }
+    t.len
+}
+
+/// Whether the `rescue` at token `i` stops the errors in `RAISED`.
+fn catches(src: str, t: [bflog.lex.Token], i: u64) -> bool {
+    let j = i + 1
+    if j >= t.len || t[j].first || t[j].code == bflog.lex.FAT_ARROW || t[j].code == 59 { return true }
+    while j < t.len && (!t[j].first || t[j - 1].code == 44) && t[j].code != bflog.lex.FAT_ARROW { if bflog.lex.one_of(RAISED, src[t[j].start..t[j].end]) { return true }; j += 1 }
+    false
+}
+
+/// Closes the regions from the innermost one to `r`.
+fn shut(mut regions: Vec<Region>, mut open: Vec<u64>, r: u64, i: u64) {
+    while open.len() > 1 {
+        let k = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        regions[k] = Region { to: i, ..regions[k] }
+        if k == r { return }
+    }
+}
+
+pub fn read(src: str, lang: bflog.lex.Lang) -> Code {
+    let toks = bflog.lex.tokens(src, lang)
+    let mates = bflog.scan.mates(src, toks.view_of(), true)
+    let t = toks.view_of()
+    let mate = mates.view_of()
+    let regions: Vec<Region> = [Region { up: NONE, what: .Root, arm: true, open: 0, body: 0, to: t.len }]
+    let place: Vec<u64> = Vec.with_capacity<u64>(t.len)
+    let opened: Map<u64, u64> = Map.new()
+    let shuts: Map<u64, u64> = Map.new()
+    let methods: Vec<Method> = []
+    let open: Vec<u64> = [0]
+    let classes: Vec<(u64, str)> = []
+    let all: Vec<Class> = []
+    for i in 0..t.len {
+        let k = t[i].kind
+        let c = t[i].code
+        // `def a = b` has no `end`.
+        while open.len() > 1 && regions[open[open.len() - 1]].to == i && regions[open[open.len() - 1]].what == What.Method { let r = regions[open[open.len() - 1]].up; shut(mut regions, mut open, r, i) }
+        if (c == 41 || c == 93 || c == 125) && mate[i] != NONE { if opened.lookup(mate[i]) is .Some(r) { shut(mut regions, mut open, r, i) } }
+        let top = open[open.len() - 1]
+        let block = if regions[top].arm && top != 0 && regions[top].what != What.Bracket { regions[top].up } else { NONE }
+        if k == bflog.lex.Kind.End && block != NONE {
+            shuts.insert(i, regions[block].open)
+            shut(mut regions, mut open, block, i)
+        }
+        let what = regions[top].what
+        let w = src[t[i].start..t[i].end]
+        let next_arm = block != NONE && (
+            (k == bflog.lex.Kind.Else && what != What.Loop) || (k == bflog.lex.Kind.If && w == "elsif") || (k == bflog.lex.Kind.Case && what == What.Case)
+            || (w == "in" && what == What.Case && t[i].first) || (k == bflog.lex.Kind.Catch && t[i].first && what != What.If) || (k == bflog.lex.Kind.Try && w == "ensure"))
+        place.push(if next_arm { block } else { open[open.len() - 1] })
+        if next_arm {
+            shut(mut regions, mut open, top, i)
+            if k == bflog.lex.Kind.Catch && catches(src, t, i) { regions[block] = Region { caught: true, ..regions[block] } }
+            open.push(regions.len())
+            regions.push(Region { up: block, what, arm: true, open: i, body: i + 1, to: t.len })
+            continue
+        }
+        let around = open[open.len() - 1]
+        if (c == 40 || c == 91 || c == 123) && mate[i] != NONE {
+            opened.insert(i, regions.len())
+            open.push(regions.len())
+            regions.push(Region { up: around, what: .Bracket, arm: true, open: i, body: i + 1, to: mate[i] })
+            continue
+        }
+        let new: What = .Root
+        if k == bflog.lex.Kind.Class { new = .Class }
+        if k == bflog.lex.Kind.Fn { new = .Method }
+        if k == bflog.lex.Kind.If && leads(src, t, i) { new = .If }
+        if k == bflog.lex.Kind.Loop && leads(src, t, i) { new = .Loop }
+        if k == bflog.lex.Kind.Switch { new = .Case }
+        if k == bflog.lex.Kind.Try && w == "begin" { new = .Try }
+        // The `do` of `while a do` opens nothing.
+        if k == bflog.lex.Kind.Do && !(regions[around].what == What.Loop && t[regions[around].open].line == t[i].line) { new = .Do }
+        if new == What.Root { continue }
+        opened.insert(i, regions.len())
+        let to = t.len
+        if new == What.Method {
+            let (n, next) = bflog.calls.header(src, t, i)
+            let listed = next < t.len && t[next].code == 40 && !t[next].first && mate[next] != NONE
+            let end = if next < t.len && t[next].first { next } else { bflog.calls.parameters_end(t, mate, next, false) }
+            let after = if listed { mate[next] + 1 } else { end }
+            let short = after < t.len && t[after].code == 61 && !t[after].first
+            let from = if short { after + 1 } else { after }
+            if short { to = endless(t, mate, from) }
+            while classes.len() > 0 && regions[classes[classes.len() - 1].0].to < i { classes.truncate(classes.len() - 1) }
+            methods.push(Method { class: if classes.len() > 0 { classes[classes.len() - 1].1.clone() } else { "" }, shared: classes.len() > 0 && bflog.calls.word(src, t, regions[classes[classes.len() - 1].0].open) == "module", own: bflog.calls.word(src, t, i + 1) == "self" || (classes.len() > 0 && bflog.calls.code(t, regions[classes[classes.len() - 1].0].open + 1) == 0x3C3C), name: if n < next && next <= t.len { src[t[n].start..t[next - 1].end].clone() } else { "" }, area: regions.len() + 1, from, to, names: names(src, t, mate, if listed { next + 1 } else { next }, end) })
+        }
+        if new == What.Class {
+            while classes.len() > 0 && regions[classes[classes.len() - 1].0].to < i { classes.truncate(classes.len() - 1) }
+            let outer = if classes.len() > 0 { classes[classes.len() - 1].1.clone() } else { "" }
+            let same = i + 1 < t.len && t[i + 1].code == 0x3C3C
+            let bflog.unused.Class { name: own, parents } = bflog.unused.class_at(src, t, mate, lang, i)
+            let name = if same { move outer } else { bflog.calls.inside(outer, own) }
+            // `class A < ::B`
+            for j in i + 1..std.num.min(i + 16, t.len - 1) { if t[j].first { break }; if t[j].code == 60 { if t[j + 1].code == 0x3A3A && parents.len() > 0 { parents[0] = "::${parents[0]}" }; break } }
+            let within: Vec<str> = []
+            for k in 0..classes.len() { within.push(classes[classes.len() - 1 - k].1.clone()) }
+            all.push(Class { name: name.clone(), module: w == "module", parents: if same { [] } else { move parents }, mixins: [], within: move within, block: regions.len() })
+            classes.push((regions.len(), move name))
+        }
+        open.push(regions.len())
+        regions.push(Region { up: around, what: new, arm: false, open: i, body: i + 1, to })
+        open.push(regions.len())
+        regions.push(Region { up: regions.len() - 1, what: new, arm: true, open: i, body: i + 1, to })
+    }
+    let c = Code { src: src.clone(), t: move toks, mate: move mates, regions: move regions, place: move place, opened: move opened, shuts: move shuts, methods: move methods, classes: move all, gone: Map.new() }
+    for r in 0..c.regions.len() {
+        let x = c.regions[r]
+        if !x.arm || x.what == What.Bracket || x.what == What.Root { continue }
+        if (x.what == What.If || x.what == What.Loop || x.what == What.Case) && c.t[x.open].kind != bflog.lex.Kind.Else { let body = c.condition_end(x.open + 1, x.to); c.regions[r] = Region { body, ..x } }
+    }
+    for m in 0..c.methods.len() { c.methods[m].to = c.regions[c.methods[m].area].to }
+    for i in 0..c.t.len() {
+        if !c.t[i].first || c.word(i) != "include" { continue }
+        let .Some(k) = c.class_of(i) else { continue }
+        let s = i + 1
+        for e in bflog.calls.cuts(c.t.view_of(), c.mate.view_of(), s, c.statement_end(i, c.regions[c.place[i]].to)) {
+            if s < e && (c.code(s) == 0x3A3A || bflog.lex.is_upper(c.src.byte(c.t[s].start))) { c.classes[k].mixins.push(c.src[c.t[s].start..c.t[e - 1].end].clone()) }
+            s = e + 1
+        }
+    }
+    c
+}
+
+/// The number of the class around token `i`.
+pub fn Code.class_of(c: Code, i: u64) -> Option<u64> {
+    let r = c.place[i]
+    while r != NONE {
+        if c.regions[r].what == What.Class { for k in 0..c.classes.len() { if c.classes[k].block == r { return .Some(k) } } }
+        r = c.regions[r].up
+    }
+    .None
+}
+
+/// The parameters in `from..to` that have a name.
+fn names(src: str, t: [bflog.lex.Token], mate: [u64], from: u64, to: u64) -> Vec<Name> {
+    let out: Vec<Name> = []
+    if from >= to { return out }
+    let s = from
+    for e in bflog.calls.cuts(t, mate, from, to) {
+        if s < e && bflog.calls.is_name(src, t, s) { out.push(Name { name: bflog.calls.word(src, t, s), keyword: bflog.calls.is_label(src, t, s) }) }
+        s = e + 1
+    }
+    out
+}
+
+/// The token after what starts at token `i`: a name, a bracket and all in it, or a block up to its `end`.
+pub fn Code.past(c: Code, i: u64) -> u64 {
+    if c.opened.lookup(i) is .Some(r) { return std.num.max(c.regions[r].to + (if c.is_short(r) { 0u64 } else { 1u64 }), i + 1) }
+    bflog.calls.after(c.mate.view_of(), i)
+}
+
+fn Code.is_short(c: Code, r: u64) -> bool { let to = c.regions[r].to; c.regions[r].what == What.Method && to < c.t.len() && c.t[to].kind != bflog.lex.Kind.End }
+
+/// The token before what ends at token `i`.
+fn Code.before(c: Code, i: u64) -> u64 {
+    let from = i
+    if c.shuts.lookup(i) is .Some(o) { from = o }
+    let m = c.mate[i]
+    if m != NONE && m < i { from = m }
+    if from > 0 { from - 1 } else { 0 }
+}
+
+/// The end of the statement at token `i`, before an `if` or `rescue` that follows it on its line, or `to`.
+pub fn Code.statement_end(c: Code, i: u64, to: u64) -> u64 {
+    let j = i
+    while j < to {
+        let x = c.t[j]
+        if x.code == 59 || x.code == 41 || x.code == 93 || x.code == 125 { return j }
+        if j > i {
+            if x.first && !goes_on(c.t.view_of(), j) { return j }
+            if (x.kind == bflog.lex.Kind.If || x.kind == bflog.lex.Kind.Loop) && c.opened.lookup(j) is .None { return j }
+            if x.kind == bflog.lex.Kind.Catch || x.kind == bflog.lex.Kind.End || x.kind == bflog.lex.Kind.Else || x.kind == bflog.lex.Kind.Case { return j }
+        }
+        j = c.past(j)
+    }
+    to
+}
+
+/// The end of a condition that starts at token `i`.
+fn Code.condition_end(c: Code, i: u64, to: u64) -> u64 {
+    let end = c.statement_end(i, to)
+    let j = i
+    while j < end { if c.t[j].kind == bflog.lex.Kind.Word && c.word(j) == "then" { return j }; j = c.past(j) }
+    end
+}
+
+/// The first token of the statement that token `i` is in.
+pub fn Code.statement_start(c: Code, i: u64) -> u64 {
+    let around = c.regions[c.place[i]]
+    // In a condition, it is the condition.
+    let from = if around.body > i { around.open + 1 } else { around.body }
+    let j = i
+    while j > from {
+        if c.t[j].first && !goes_on(c.t.view_of(), j) { return j }
+        let p = c.t[j - 1]
+        if p.code == 59 || p.code == 124 && c.is_header(j - 1) || (p.kind == bflog.lex.Kind.Word && c.word(j - 1) == "then") { return j }
+        if j == 1 { return 0 }
+        j = c.before(j - 1) + 1
+        if j == 1 && c.code(0) != 0 { return 0 }
+    }
+    j
+}
+
+/// Whether the `|` at token `i` ends the parameters of a block.
+fn Code.is_header(c: Code, i: u64) -> bool {
+    let from = c.regions[c.place[i]].body
+    if c.code(from) != 124 { return false }
+    let j = from + 1
+    while j < i { if c.code(j) == 124 { return false }; j += 1 }
+    j == i && i > from
+}
+
+/// The statements in `from..to`, each with its end and that of the `if` or `rescue` behind it.
+pub fn Code.statements(c: Code, from: u64, to: u64) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    let i = from
+    if c.code(i) == 124 { i += 1; while i < to && c.code(i) != 124 { i += 1 }; i += 1 }
+    while i < to {
+        if c.code(i) == 59 || (c.t[i].kind == bflog.lex.Kind.Word && c.word(i) == "then") { i += 1; continue }
+        let end = c.statement_end(i, to)
+        let last = end
+        while last < to && !c.t[last].first && (c.t[last].kind == bflog.lex.Kind.If || c.t[last].kind == bflog.lex.Kind.Loop || c.t[last].kind == bflog.lex.Kind.Catch) { last = std.num.max(c.statement_end(last + 1, to), last + 1) }
+        if end > i { out.push((i, end, last)) }
+        i = std.num.max(last, i + 1)
+    }
+    out
+}
+
+/// The tokens in `from..to`, outside brackets and blocks, that are one of these operators or words.
+pub fn Code.top(c: Code, from: u64, to: u64, codes: [u64], word: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let j = from
+    while j < to {
+        for x in codes { if c.t[j].code == x { out.push(j) } }
+        if word.len() > 0 && c.t[j].kind == bflog.lex.Kind.Logic && c.word(j) == word { out.push(j) }
+        j = c.past(j)
+    }
+    out
+}
+
+/// Whether the code in `from..to` never goes on after its last statement. In a callback, an `answer` such as `render` counts too.
+pub fn Code.leaves(c: Code, from: u64, to: u64, answer: bool) -> bool {
+    let all = c.statements(from, to)
+    if all.len() == 0 { return false }
+    let (s, end, last) = all[all.len() - 1]
+    last == end && c.exits(s, end, answer)
+}
+
+/// What `gone` says of the call to an own method at token `i`.
+fn Code.gone_at(c: Code, i: u64) -> u64 {
+    if c.gone.len() == 0 || !c.is_name(i) || c.is_label(i) || (i > 0 && c.is_dot(i - 1)) || c.code(i + 1) == 61 { return 0 }
+    let .Some(k) = c.class_of(i) else { return 0 }
+    let how = c.gone.lookup("${c.classes[k].name}|${c.word(i)}") ?? 0
+    if how != 0 && c.in_own(i) { 0 } else { how }
+}
+
+/// Whether token `i` is in a method of the class itself.
+fn Code.in_own(c: Code, i: u64) -> bool {
+    let r = c.place[i]
+    while r != NONE {
+        let x = c.regions[r]
+        if x.what == What.Method && c.word(x.open + 1) == "self" { return true }
+        if x.what == What.Class { return c.code(x.open + 1) == 0x3C3C }
+        r = x.up
+    }
+    false
+}
+
+/// Whether a name says that the method answers a request.
+pub fn says_answer(name: str) -> bool {
+    if name.ends_with("?") || name == "render_to_string" || name == "render_to_body" { return false }
+    name.starts_with("redirect_to_") || name.starts_with("redirect_back_") || (name.starts_with("render") && name.len() > 6 && (name.byte(6) == '_' || (name.byte(6) >= '0' && name.byte(6) <= '9')))
+}
+
+/// Whether the method at token `i` answers a request. One that is not found goes by its name.
+pub fn Code.answers(c: Code, i: u64) -> bool {
+    if !c.is_name(i) || c.is_label(i) || c.code(i + 1) == 61 || c.is_dot(i + 1) { return false }
+    let w = c.word(i)
+    if bflog.lex.one_of(ANSWERING, w) { return true }
+    let how = c.gone_at(i)
+    if how == 0 { says_answer(w) } else { how != RETURNS }
+}
+
+/// Whether the name at token `i` is a parameter of a block around it: `->(a) { a }`, `{ |a| a }`.
+fn Code.is_given(c: Code, i: u64) -> bool {
+    let r = c.place[i]
+    while r != NONE {
+        let o = c.regions[r].open
+        if c.code(o + 1) == 124 && c.word(o + 2) == c.word(i) || (o > 2 && c.code(o - 1) == 41 && c.word(o - 2) == c.word(i) && c.code(o - 3) == 40) { return true }
+        r = c.regions[r].up
+    }
+    false
+}
+
+/// Whether the statement in `from..to` leaves the method or the loop: `return a`, `raise b`, `c and return`.
+pub fn Code.exits(c: Code, from: u64, to: u64, answer: bool) -> bool {
+    if from >= to || c.is_label(from) { return false }
+    // A callback without a name may get the controller: `->(a) { a.head :ok }`.
+    if answer && (c.answers(from) || (c.is_dot(from + 1) && c.answers(from + 2) && (c.word(from) == "self" || (c.is_name(from) && c.is_given(from))))) { return true }
+    if c.gone_at(from) & RAISES != 0 { return true }
+    if bflog.lex.one_of(["return", "raise", "next", "break", "fail", "redo", "throw", "retry"], c.word(from)) { return true }
+    for j in c.top(from, to, [bflog.lex.AND], "and") { if bflog.lex.one_of(["return", "next", "break"], c.word(j + 1)) { return true } }
+    false
+}
+
+/// Whether what happens in region `a` reaches token `i`: `None` if it cannot, else whether it always happened before.
+pub fn Code.reaches(c: Code, a: u64, i: u64) -> Option<bool> {
+    let around: Map<u64, bool> = Map.new()
+    let r = c.place[i]
+    while r != NONE { around.insert(r, true); r = c.regions[r].up }
+    let k = a
+    while k != NONE {
+        if around.lookup(k) is .Some(_) {
+            if k == a { return .Some(true) }
+            // Another arm of the same `if`.
+            return if !c.regions[k].arm && (c.regions[k].what == What.If || c.regions[k].what == What.Case) && c.place[i] != k { .None } else { .Some(false) }
+        }
+        k = c.regions[k].up
+    }
+    .None
+}
+
+/// The innermost region that token `i` always runs in: that around its parentheses and around the condition of an `if`.
+pub fn Code.sure_of(c: Code, i: u64) -> u64 {
+    let r = c.place[i]
+    while c.regions[r].up != NONE {
+        let x = c.regions[r]
+        let first = x.arm && x.what != What.Bracket && x.body > i && c.regions[x.up].open == x.open
+        let round = x.what == What.Bracket && c.code(x.open) != 123
+        if !first && !round { return r }
+        r = if first { c.regions[x.up].up } else { x.up }
+    }
+    r
+}
+
+/// Whether token `i` always runs when `sure_of` it does: it has no `if` behind it and no `&&` before it.
+pub fn Code.always(c: Code, i: u64) -> bool {
+    let at = i
+    while true {
+        let r = c.place[at]
+        let s = c.statement_start(at)
+        let end = c.statement_end(s, c.regions[r].to)
+        if end < c.t.len() && !c.t[end].first && (c.t[end].kind == bflog.lex.Kind.If || c.t[end].kind == bflog.lex.Kind.Loop) { return false }
+        if c.top(s, at, [bflog.lex.AND, bflog.lex.OR, bflog.lex.AND_SET, bflog.lex.OR_SET, 63], "and").len() > 0 || c.top(s, at, [], "or").len() > 0 { return false }
+        if c.regions[r].what != What.Bracket || c.code(c.regions[r].open) == 123 { return true }
+        at = c.regions[r].open
+    }
+    true
+}
+
+/// Whether an error at token `i` is rescued.
+pub fn Code.is_rescued(c: Code, i: u64) -> bool {
+    let r = c.place[i]
+    while r != NONE {
+        let x = c.regions[r]
+        // Only the first arm of `begin a rescue b end` is protected.
+        if x.arm && x.up != NONE && c.regions[x.up].caught && c.regions[x.up].open == x.open { return true }
+        r = x.up
+    }
+    // `a rescue b`, in the same parentheses or around them.
+    let at = i
+    while true {
+        let x = c.regions[c.place[at]]
+        let end = c.statement_end(c.statement_start(at), x.to)
+        if end < c.t.len() && c.t[end].kind == bflog.lex.Kind.Catch && !c.t[end].first { return true }
+        if x.what != What.Bracket || c.code(x.open) == 123 { return false }
+        at = x.open
+    }
+    false
+}

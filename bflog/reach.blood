@@ -1,0 +1,332 @@
+/// The objects that code reaches through to get at others: `account.type` in `account.type.slug`, and the shortcuts it passes by.
+/// What `compare` tells is modeled in `.agents/specs/2026-12-26-bflog-paths.qnt`.
+namespace bflog.reach
+
+/// What is done with the last name of a run: `a.b.c`, `a.b.c(1)` or `a.b.c = 1`.
+@derive(Copy, Eq)
+pub enum Use { Read, Given, Set }
+
+/// Names read one after the other: `account`, `type`, `slug`. `rooted` is set if the first is a variable or a method of our own.
+/// `seen` tells the text of the line from others, and `near` that of the line and those next to it.
+pub struct Run { pub line: u64, pub seen: u64, pub near: u64, pub names: Vec<str>, pub rooted: bool, pub last: Use }
+
+/// A method that only reads a path, `tier` for `type.slug`. `hidden` is set if no other object may call it, and `hands` if it hands on what it is given.
+pub struct Short { pub class: str, pub name: str, pub path: Vec<str>, pub line: u64, pub hidden: bool, pub hands: bool }
+
+/// A class, those it includes and builds on as they are written, and the names around it, from the inside out.
+pub struct Kin { pub name: str, pub mixins: Vec<str>, pub parents: Vec<str>, pub within: Vec<str> }
+
+/// `declared` has every name that the file gives to something an object has, and `nouns` those that are objects themselves.
+/// `methods` are those of objects, as `A::B#c`, `fields` what a class declares by name, and `hides` those that `private :c` names.
+pub struct Part { pub runs: Vec<Run> = [], pub declared: Vec<str> = [], pub nouns: Vec<str> = [], pub shorts: Vec<Short> = [], pub methods: Vec<str> = [], pub fields: Vec<str> = [], pub hides: Vec<str> = [], pub kin: Vec<Kin> = [] }
+
+pub struct Place { pub path: str, pub line: u64 }
+
+/// `things` are what is behind it, the most used first, each with its number of places. `web` is set for JavaScript and TypeScript.
+pub struct Object { pub name: str, pub web: bool, pub files: u64, pub things: Vec<(str, u64)>, pub places: Vec<Place> }
+
+/// A path that `instead` stands for, declared at `home`, and the places that spell it out.
+pub struct Passed { pub path: str, pub instead: str, pub home: Place, pub places: Vec<Place> }
+
+/// The runs of file `paths[file]`.
+struct Reads { file: u64, web: bool, runs: Vec<Run> }
+
+struct Shortcut { instead: str, home: Place, hands: bool }
+
+/// `declared` has the names of Ruby and those of the web apart. `shortcuts` are found by their whole path, `account.type.slug`, which has `longest` names at most.
+pub struct Survey { pub paths: Vec<str>, reads: Vec<Reads>, declared: Map<str, bool>, shortcuts: Map<str, Shortcut>, longest: u64, pub skipped: Vec<str> }
+
+@derive(Copy, Eq)
+pub enum Cause { Passing, Reach }
+
+pub struct News { pub cause: Cause, pub path: str, pub line: u64, pub text: str }
+
+/// From how many files code must reach through an object already for a new thing behind it to be told.
+const WIDE: u64 = 10
+
+/// Keeps what was read in a row from token `t` on, if it is long enough to matter.
+pub fn note(mut out: Part, src: str, t: bflog.lex.Token, move names: Vec<str>, rooted: bool, last: Use) {
+    if names.len() > 2 { out.runs.push(Run { line: t.line, seen: line_hash(src, t.start, false), near: line_hash(src, t.start, true), names: move names, rooted, last }) }
+}
+
+/// Whether a path ends at this name, because every value, list or record has it, or the framework. A class or an association of ours may be called like the former.
+fn ends(name: str, web: bool, rooted: bool, nouns: Map<str, bool>) -> bool {
+    if name.len() == 0 { return true }
+    if web { return bflog.reach_web.is_common(name, rooted) }
+    bflog.reach_ruby.is_framework(name, rooted) || (!rooted && bflog.reach_ruby.is_common(name) && nouns.lookup(name) is .None)
+}
+
+/// The parts of a run between the names that end a path.
+fn split(mut out: Vec<Run>, run: Run, web: bool, nouns: Map<str, bool>) {
+    let part: Vec<str> = []
+    let n = run.names.len()
+    for i in 0..n + 1 {
+        if i < n { if !ends(run.names[i], web, i == 0 && run.rooted, nouns) { part.push(run.names[i].clone()); continue } }
+        if part.len() > 2 { out.push(Run { line: run.line, seen: run.seen, near: run.near, names: part.clone(), rooted: run.rooted, last: if i == n { run.last } else { .Read } }) }
+        part = []
+    }
+}
+
+/// The text of the line at `at`, without what it is indented by, or of that line and the two next to it.
+fn line_hash(src: str, at: u64, near: bool) -> u64 {
+    let d: [u8] = src
+    let from = at
+    let to = at
+    for i in 0..if near { 2u64 } else { 1u64 } {
+        if i > 0 { if from > 0 { from -= 1 }; if to < d.len { to += 1 } }
+        while from > 0 && d[from - 1] != '\n' { from -= 1 }
+        while to < d.len && d[to] != '\n' { to += 1 }
+    }
+    if !near { while from < at && (d[from] == ' ' || d[from] == '\t') { from += 1 } }
+    bflog.lex.hash(d[from..to])
+}
+
+/// `customer_record` for `Billing::CustomerRecord`
+fn snake(class: str) -> str {
+    let name = bflog.purity.own(class)
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !bflog.lex.is_upper(b) { out.push_byte(b); continue }
+        let next_low = i + 1 < name.len() && !bflog.lex.is_upper(name.byte(i + 1))
+        if i > 0 && name.byte(i - 1) != '_' && (!bflog.lex.is_upper(name.byte(i - 1)) || next_low) { out.push_byte('_') }
+        out.push_byte(b + 32)
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// Every class by its full name.
+struct Classes { kin: Map<str, Vec<Kin>>, shorts: Map<str, Vec<(Short, str)>>, methods: Map<str, u64>, fields: Map<str, bool>, hides: Map<str, bool>, nouns: Map<str, bool> }
+
+/// The full name of a parent, as far as the names around it tell.
+fn written(k: Classes, x: Kin, name: str) -> Option<str> {
+    if name.starts_with("::") { return .Some(name[2..name.len()].clone()) }
+    for a in x.within { let full = "$a::$name"; if k.kin.lookup(full) is .Some(_) { return .Some(move full) } }
+    let own = "${x.name}::$name"
+    if k.kin.lookup(own) is .Some(_) { return .Some(move own) }
+    if k.kin.lookup(name) is .Some(_) { .Some(name.clone()) } else { .None }
+}
+
+/// Adds the class and all it includes and builds on, in the order that Ruby looks for a method.
+fn climb(k: Classes, class: str, mut out: Vec<str>) {
+    if out.len() > 200 || bflog.lex.one_of(out.view_of(), class) { return }
+    out.push(class.clone())
+    let .Some(list) = k.kin.lookup(class) else { return }
+    for x in list { for i in 0..x.mixins.len() { if written(k, x, x.mixins[x.mixins.len() - 1 - i]) is .Some(full) { climb(k, full, mut out) } } }
+    for x in list { for p in x.parents { if written(k, x, p) is .Some(full) { climb(k, full, mut out) } } }
+}
+
+/// The shortcuts of every class that a variable can be named after, by their whole path.
+fn shortcuts(k: Classes) -> (Map<str, Shortcut>, u64) {
+    // Several classes may go by one name. A variable means the one without a module around it.
+    let named: Map<str, Vec<str>> = Map.new()
+    for name in k.kin.keys_view() { let list: Vec<str> = named.remove(snake(name)) ?? []; list.push(name.clone()); named.insert(snake(name), move list) }
+    let out: Map<str, Shortcut> = Map.new()
+    let longest: u64 = 0
+    for word in named.keys_view() {
+        let .Some(list) = named.lookup(word) else { continue }
+        let class = if list.len() == 1 { list[0].clone() } else { "" }
+        if list.len() > 1 { for x in list { if !x.contains("::") { class = x.clone() } } }
+        if class.len() == 0 { continue }
+        let line: Vec<str> = []
+        climb(k, class, mut line)
+        for i in 0..line.len() {
+            let .Some(shorts) = k.shorts.lookup(line[i]) else { continue }
+            for (s, path) in shorts {
+                let own = "${s.class}#${s.name}"
+                // A second one in the same class may be what counts.
+                let anew = (k.methods.lookup(own) ?? 0) > 1
+                for j in 0..i { let above = "${line[j]}#${s.name}"; if k.methods.lookup(above) is .Some(_) || k.fields.lookup(above) is .Some(_) { anew = true } }
+                // `type.nil?` says something else than its name.
+                for n in s.path { if ends(n, false, false, k.nouns) { anew = true } }
+                let whole = "$word.${path_of(s.path.view_of())}"
+                if s.hidden || anew || k.hides.lookup(own) is .Some(_) || out.lookup(whole) is .Some(_) { continue }
+                longest = std.num.max(longest, s.path.len() + 1)
+                out.insert(move whole, Shortcut { instead: "$word.${s.name}", home: Place { path: path.clone(), line: s.line }, hands: s.hands })
+            }
+        }
+    }
+    (move out, longest)
+}
+
+fn read_file(s: bflog.Source) -> Part { if s.lang.web() { bflog.reach_web.read(s.text, s.lang) } else { bflog.reach_ruby.read(s.text, s.lang, s.path) } }
+
+/// `account.type.slug`
+fn path_of(names: [str]) -> str { let out = names[0].clone(); for n in names[1..] { out = "$out.$n" }; out }
+
+fn key(web: bool, name: str) -> str { if web { "web $name" } else { name.clone() } }
+
+pub fn read(files: bflog.Files) -> Survey needs { std.tasks.Tasks } {
+    let ids: Vec<u64> = []
+    for s in files.scored { if bflog.is_ours(s.path) { ids.push(s.id) } }
+    let parts = std.tasks.par_map_dynamic(ids.view_of(), 8, { id => read_file(files.scored[id]) })
+    let out = Survey { paths: [], reads: [], declared: Map.new(), shortcuts: Map.new(), longest: 0, skipped: bflog.unread(files) }
+    let k = Classes { kin: Map.new(), shorts: Map.new(), methods: Map.new(), fields: Map.new(), hides: Map.new(), nouns: Map.new() }
+    let f: u64 = 0
+    for part in move parts {
+        let source: view bflog.Source = files.scored[ids[f]]
+        let web = source.lang.web()
+        let Part { runs, declared, nouns, shorts, methods, fields, hides, kin } = move part
+        out.paths.push(source.path.clone())
+        for name in declared { out.declared.insert(key(web, name), true) }
+        for m in move methods { add(mut k.methods, move m) }
+        for m in move fields { k.fields.insert(move m, true) }
+        for m in move hides { k.hides.insert(move m, true) }
+        for name in move nouns { k.nouns.insert(move name, true) }
+        for x in move kin { if !x.name.contains("::") && !bflog.lex.one_of(bflog.calls.LIBRARY, x.name) { k.nouns.insert(snake(x.name), true) }; let list: Vec<Kin> = k.kin.remove(x.name) ?? []; let name = x.name.clone(); list.push(move x); k.kin.insert(move name, move list) }
+        for s in move shorts { let list: Vec<(Short, str)> = k.shorts.remove(s.class) ?? []; let class = s.class.clone(); list.push((move s, source.path.clone())); k.shorts.insert(move class, move list) }
+        out.reads.push(Reads { file: f, web, runs: move runs })
+        f += 1
+    }
+    for i in 0..out.reads.len() {
+        let runs: Vec<Run> = []
+        for run in out.reads[i].runs { split(mut runs, run, out.reads[i].web, k.nouns) }
+        out.reads[i].runs = move runs
+    }
+    let (found, longest) = shortcuts(k)
+    out.shortcuts = move found
+    out.longest = longest
+    out
+}
+
+/// Whether the repository gives this name to something an object has. `type_id` and `paid?` come with `type` and `paid`.
+fn Survey.declares(s: Survey, web: bool, name: str) -> bool {
+    if s.declared.lookup(key(web, name)) is .Some(_) { return true }
+    if web { return false }
+    let stem = bflog.purity.stem(name)
+    if s.declared.lookup(stem) is .Some(_) { return true }
+    for end in ["_id", "_ids"] { if name.ends_with(end) { return s.declared.lookup(name[0..name.len() - end.len]) is .Some(_) } }
+    false
+}
+
+/// An object that is being counted. `last` is the file it was last found in.
+struct Tally { name: str, web: bool, files: u64, last: u64, things: Map<str, u64>, order: Vec<str>, places: Vec<Place> }
+
+pub fn objects(s: Survey) -> Vec<Object> {
+    let at: Map<str, u64> = Map.new()
+    let all: Vec<Tally> = []
+    for r in s.reads { for run in r.runs { for i in 0..run.names.len() - 2 {
+        let thing = run.names[i + 2].clone()
+        if !s.declares(r.web, run.names[i + 1]) || !s.declares(r.web, thing) { continue }
+        let name = "${run.names[i]}.${run.names[i + 1]}"
+        let n = at.lookup(key(r.web, name)) ?? all.len()
+        if n == all.len() { at.insert(key(r.web, name), n); all.push(Tally { name: move name, web: r.web, files: 0, last: bflog.params.NONE, things: Map.new(), order: [], places: [] }) }
+        if all[n].last != r.file { all[n].last = r.file; all[n].files += 1 }
+        let count = all[n].things.lookup(thing) ?? 0
+        if count == 0 { all[n].order.push(thing.clone()) }
+        all[n].things.insert(move thing, count + 1)
+        all[n].places.push(Place { path: s.paths[r.file].clone(), line: run.line })
+    } } }
+    let out: Vec<Object> = []
+    for x in move all {
+        let things: Vec<(str, u64)> = []
+        for name in x.order { things.push((name.clone(), x.things.lookup(name) ?? 0)) }
+        things.sort_by(|a: (str, u64), b: (str, u64)| -> std.Ordering { if a.1 != b.1 { return if a.1 > b.1 { .Less } else { .Greater } }; a.0.cmp(b.0) })
+        out.push(Object { name: x.name.clone(), web: x.web, files: x.files, things: move things, places: x.places.clone() })
+    }
+    out.sort_by(|a: Object, b: Object| -> std.Ordering {
+        if a.files != b.files { return if a.files > b.files { .Less } else { .Greater } }
+        if a.places.len() != b.places.len() { return if a.places.len() > b.places.len() { .Less } else { .Greater } }
+        if a.name != b.name { return a.name.cmp(b.name) }
+        if b.web { .Less } else { .Greater }
+    })
+    out
+}
+
+/// A place that spells out the path `whole`.
+struct Spelled { whole: str, file: u64, line: u64, seen: u64, near: u64 }
+
+/// The places of `s` that pass by a shortcut that `known` has. Of two shortcuts from the same object, the longer path counts.
+fn spelled(s: Survey, known: Survey) -> Vec<Spelled> {
+    let out: Vec<Spelled> = []
+    for r in s.reads {
+        if r.web { continue }
+        for run in r.runs {
+            let i: u64 = 0
+            while i + 2 < run.names.len() {
+                let to = std.num.min(run.names.len(), i + known.longest)
+                while to > i + 2 {
+                    let whole = path_of(run.names[i..to])
+                    let last = if to == run.names.len() { run.last } else { Use.Read }
+                    if known.shortcuts.lookup(whole) is .Some(short) { if last == Use.Read || (last == Use.Given && short.hands) { out.push(Spelled { whole: move whole, file: r.file, line: run.line, seen: run.seen, near: run.near }); break } }
+                    to -= 1
+                }
+                i = if to > i + 2 { to - 1 } else { i + 1 }
+            }
+        }
+    }
+    out
+}
+
+/// The most passed by first.
+pub fn passed(s: Survey) -> Vec<Passed> {
+    let at: Map<str, u64> = Map.new()
+    let out: Vec<Passed> = []
+    for x in spelled(s, s) {
+        let .Some(short) = s.shortcuts.lookup(x.whole) else { continue }
+        let n = at.lookup(x.whole) ?? out.len()
+        if n == out.len() { at.insert(x.whole.clone(), n); out.push(Passed { path: x.whole.clone(), instead: short.instead.clone(), home: Place { path: short.home.path.clone(), line: short.home.line }, places: [] }) }
+        out[n].places.push(Place { path: s.paths[x.file].clone(), line: x.line })
+    }
+    out.sort_by(|a: Passed, b: Passed| -> std.Ordering { if a.places.len() != b.places.len() { return if a.places.len() > b.places.len() { .Less } else { .Greater } }; a.path.cmp(b.path) })
+    out
+}
+
+fn add(mut m: Map<str, u64>, move key: str) { let n = m.lookup(key) ?? 0; m.insert(move key, n + 1) }
+
+/// The object at `i` and what is behind it. `paid?` and `paid_was` are `paid` by other names.
+fn reach_of(web: bool, run: Run, i: u64) -> str { key(web, "${run.names[i]}.${run.names[i + 1]}.${if web { run.names[i + 2].clone() } else { bflog.purity.stem(run.names[i + 2]) }}") }
+
+/// What a change added. How often a path occurs is compared for the whole repository, so code that only moved is no news.
+pub fn compare(before: Survey, after: Survey) -> Vec<News> {
+    let out: Vec<News> = []
+    let old: Map<str, u64> = Map.new()
+    let old_in: Map<str, u64> = Map.new()
+    let lines: Map<str, bool> = Map.new()
+    for x in spelled(before, after) {
+        add(mut old, x.whole.clone())
+        add(mut old_in, "${before.paths[x.file]}|${x.whole}")
+        lines.insert("${x.seen}|${x.whole}", true)
+        lines.insert("near ${x.near}|${x.whole}", true)
+    }
+    let now = spelled(after, after)
+    let left: Map<str, u64> = Map.new()
+    let grown: Map<str, u64> = Map.new()
+    for x in now { add(mut left, x.whole.clone()); add(mut grown, "${after.paths[x.file]}|${x.whole}") }
+    let told: Vec<bool> = Vec.filled<bool>(now.len(), false)
+    // First the lines that were nowhere before, then those with others next to them, and of each the ones in a file that has more now.
+    for pass in 0..6u64 {
+        for i in 0..now.len() {
+            let x: view Spelled = now[i]
+            let here = "${after.paths[x.file]}|${x.whole}"
+            let more = left.lookup(x.whole) ?? 0
+            let more_here = grown.lookup(here) ?? 0
+            if told[i] || more <= (old.lookup(x.whole) ?? 0) { continue }
+            if pass < 2 && lines.lookup("${x.seen}|${x.whole}") is .Some(_) { continue }
+            if pass < 4 && lines.lookup("near ${x.near}|${x.whole}") is .Some(_) { continue }
+            if pass % 2 == 0 && more_here <= (old_in.lookup(here) ?? 0) { continue }
+            left.insert(x.whole.clone(), more - 1)
+            if more_here > 0 { grown.insert(move here, more_here - 1) }
+            told[i] = true
+        }
+    }
+    for i in 0..now.len() {
+        if !told[i] { continue }
+        let x: view Spelled = now[i]
+        let .Some(short) = after.shortcuts.lookup(x.whole) else { continue }
+        out.push(News { cause: .Passing, path: after.paths[x.file].clone(), line: x.line, text: "spells out ${x.whole}, which ${short.instead} does (${short.home.path})" })
+    }
+    let wide: Map<str, u64> = Map.new()
+    for o in objects(before) { if o.files >= WIDE { wide.insert(key(o.web, o.name), o.files) } }
+    let known: Map<str, bool> = Map.new()
+    for r in before.reads { for run in r.runs { for i in 0..run.names.len() - 2 { known.insert(reach_of(r.web, run, i), true) } } }
+    for r in after.reads { for run in r.runs { for i in 0..run.names.len() - 2 {
+        let name = "${run.names[i]}.${run.names[i + 1]}"
+        let .Some(files) = wide.lookup(key(r.web, name)) else { continue }
+        let whole = reach_of(r.web, run, i)
+        if known.lookup(whole) is .Some(_) || !after.declares(r.web, run.names[i + 2]) { continue }
+        known.insert(move whole, true)
+        out.push(News { cause: .Reach, path: after.paths[r.file].clone(), line: run.line, text: "first to use ${run.names[i + 2]} behind $name, which $files files already reach through" })
+    } } }
+    out
+}

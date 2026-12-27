@@ -1,0 +1,170 @@
+/// The functions of a JavaScript or TypeScript file and the methods of its classes, and the names in them that may be the file's or the object's own.
+namespace bflog.cohesion_web
+
+const NONE: u64 = bflog.params.NONE
+
+/// Words before what a file or a class declares.
+const MODIFIERS: [str; 14] = ["export", "default", "declare", "abstract", "async", "public", "private", "protected", "readonly", "override", "static", "accessor", "get", "set"]
+/// Calls that give back the function they take.
+const WRAPPERS: [str; 3] = ["memo", "forwardRef", "observer"]
+
+/// Whether the token at `i` starts a statement of the block around it, or a member of a class.
+fn starts(f: bflog.purity_web.File, i: u64) -> bool {
+    if i == 0 { return true }
+    let p = f.t[i - 1]
+    if p.code == 59 { return true }
+    if !f.t[i].first { return false }
+    let c = f.t[i]
+    if p.code == 125 { return c.kind != bflog.lex.Kind.Op || c.code == 91 || c.code == 42 }
+    if p.kind == bflog.lex.Kind.Op && p.code != 41 && p.code != 93 && p.code != 62 { return p.code == 123 }
+    c.kind != bflog.lex.Kind.Op
+}
+
+/// The statements or members in `from..to`, each with its end.
+fn pieces(f: bflog.purity_web.File, from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at = from
+    let j = from
+    while j < to {
+        if j > at && starts(f, j) { out.push((at, j)); at = j }
+        j = f.past(j)
+    }
+    if at < to { out.push((at, to)) }
+    out
+}
+
+/// The first token from `i` on that is no modifier. `get(` is a name.
+fn unmodified(f: bflog.purity_web.File, i: u64, to: u64) -> u64 {
+    let j = i
+    while j + 1 < to && bflog.lex.one_of(MODIFIERS, f.word(j)) && f.code(j + 1) != 40 && f.code(j + 1) != 61 && f.code(j + 1) != 58 && f.code(j + 1) != 59 && f.code(j + 1) != 60 { j += 1 }
+    j
+}
+
+/// The names that the function which spans `from..to` sets for itself.
+fn own_names(f: bflog.purity_web.File, extents: [bflog.params.Extent], from: u64, to: u64) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    for e in extents { if e.end > from && e.start < to { let (a, b) = f.parameters(e); for n in f.names(a, b) { out.insert(f.word(n), true) } } }
+    for i in from..to {
+        let w = f.word(i)
+        if (w == "const" || w == "let" || w == "var") && f.t[i].kind == bflog.lex.Kind.Word && i + 1 < to { for n in f.names(i + 1, std.num.min(f.past(i + 1), to)) { out.insert(f.word(n), true) } }
+        // A function inside.
+        if f.t[i].kind == bflog.lex.Kind.Fn && i > from && f.is_name(i + 1) { out.insert(f.word(i + 1), true) }
+    }
+    out
+}
+
+/// Types that come with the language, but may be the name of a function too.
+const TYPES: [str; 9] = ["string", "number", "boolean", "object", "symbol", "bigint", "unknown", "never", "any"]
+
+/// Whether the name at token `i` is looked up by itself: no part of `a.b`, no `string` as a type, and no key as in `{ b: 1 }`, `{ b() {} }` and `{ readonly b?: c; d: e }`.
+fn is_free(f: bflog.purity_web.File, i: u64) -> bool {
+    if !f.is_name(i) || (i > 0 && f.is_dot(i - 1)) { return false }
+    if i > 0 && f.code(i + 1) != 40 && bflog.lex.one_of(TYPES, f.word(i)) {
+        let c = f.code(i - 1)
+        if c == 58 || c == 124 || c == 38 || c == 60 || f.code(i + 1) == 62 || f.code(i + 1) == 91 || bflog.lex.one_of(["as", "is", "extends", "satisfies"], f.word(i - 1)) { return false }
+    }
+    if i > 0 && f.code(i + 1) == 40 && f.mate[i + 1] != NONE && (f.code(i - 1) == 123 || f.code(i - 1) == 44) && f.code(f.mate[i + 1] + 1) == 123 { return false }
+    if i == 0 || !(f.code(i + 1) == 58 || (f.code(i + 1) == 63 && f.code(i + 2) == 58)) { return true }
+    let before = f.code(i - 1)
+    !(before == 123 || before == 44 || before == 59 || f.word(i - 1) == "readonly" || (f.t[i].first && before != 63))
+}
+
+/// The names in `from..to` that may be the file's.
+fn free(f: bflog.purity_web.File, extents: [bflog.params.Extent], from: u64, to: u64) -> Vec<str> {
+    let own = own_names(f, extents, from, to)
+    let out: Vec<str> = []
+    for i in from..to { if is_free(f, i) && own.lookup(f.word(i)) is .None { out.push(f.word(i)) } }
+    out
+}
+
+/// The names in `from..to` that are the object's: `this.a`, `{ a } = this`.
+fn held(f: bflog.purity_web.File, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..to {
+        if f.word(i) != "this" { continue }
+        if f.is_dot(i + 1) { out.push(f.word(i + 2)); if f.word(i + 2) == "setState" { out.push("state") } }
+        if i > 1 && f.code(i - 1) == 61 && f.code(i - 2) == 125 && f.mate[i - 2] != NONE { for j in f.mate[i - 2] + 1..i - 2 { if f.is_name(j) { out.push(f.word(j)) } } }
+    }
+    out
+}
+
+/// The function that starts at token `i`, or is all that `memo` takes there, or `NONE`.
+fn function_at(f: bflog.purity_web.File, extents: [bflog.params.Extent], i: u64) -> u64 {
+    let at = i
+    let n = i
+    while f.is_name(n) && f.is_dot(n + 1) { n += 2 }
+    if bflog.lex.one_of(WRAPPERS, f.word(n)) { let o = n + 1; while o < f.t.len() && f.code(o) != 40 && f.code(o) != 59 { o += 1 }; at = o + 1 }
+    for e in extents { if e.start == at { return at } }
+    NONE
+}
+
+/// The `=` in `from..to` that is outside brackets.
+fn equals(f: bflog.purity_web.File, from: u64, to: u64) -> u64 { let j = from; while j < to { if f.code(j) == 61 { return j }; j = f.past(j) }; NONE }
+
+fn class_unit(f: bflog.purity_web.File, extents: [bflog.params.Extent], l: bflog.lex.Lang, i: u64, to: u64) -> Option<bflog.cohesion.Unit> {
+    let o = i
+    while o < to && f.code(o) != 123 { o = if f.code(o) == 60 { f.type_end(o) } else { f.past(o) } }
+    if o >= to || f.mate[o] == NONE { return .None }
+    let bflog.unused.Class { name, parents: _ } = bflog.unused.class_at(f.src, f.t.view_of(), f.mate.view_of(), l, i)
+    if name.len() == 0 { return .None }
+    let u = bflog.cohesion.Unit { name: move name, loose: false, line: f.t[i].line }
+    // `this.a = 1`
+    for j in o..f.mate[o] { if f.word(j) == "this" && f.is_dot(j + 1) { if f.code(j + 3) == 61 { u.state.push(f.word(j + 2)) }; if f.word(j + 2) == "setState" { u.state.push("state") } } }
+    for (from, end) in pieces(f, o + 1, f.mate[o]) {
+        let n = unmodified(f, from, end)
+        if f.code(n) == 42 { n += 1 }
+        let still = false
+        for j in from..n { if f.word(j) == "static" { still = true } }
+        if still || !f.is_name(n) { continue }
+        if f.word(n) == "constructor" && f.mate[n + 1] != NONE {
+            // `constructor(private a: B)`
+            for j in n + 2..f.mate[n + 1] { if f.is_name(j) && bflog.lex.one_of(MODIFIERS, f.word(j - 1)) { u.state.push(f.word(j)) } }
+            continue
+        }
+        let is = equals(f, n, end)
+        let method = f.code(n + 1) == 40 || f.code(n + 1) == 60 || (is != NONE && function_at(f, extents, is + 1) != NONE)
+        if method { u.add(bflog.cohesion.Member { name: f.word(n), line: f.t[n].line, uses: held(f, n, end), said: [] }) } else { u.state.push(f.word(n)) }
+    }
+    .Some(move u)
+}
+
+pub fn read(src: str, l: bflog.lex.Lang) -> bflog.cohesion.Part {
+    let r = bflog.scan.scan(src, l, 0, NONE)
+    let extents = r.extents.view_of()
+    let f = bflog.purity_web.open(src, l)
+    let out = bflog.cohesion.Part { known: bflog.purity.Part {} }
+    let file = bflog.cohesion.Unit { name: "", loose: true, line: 1 }
+    for (from, end) in pieces(f, 0, f.t.len()) {
+        let i = unmodified(f, from, end)
+        let w = f.word(i)
+        if f.t[i].kind == bflog.lex.Kind.Fn {
+            let n = if f.code(i + 1) == 42 { i + 2 } else { i + 1 }
+            if f.is_name(n) { file.add(bflog.cohesion.Member { name: f.word(n), line: f.t[i].line, uses: free(f, extents, n + 1, end), said: [] }) }
+            continue
+        }
+        if f.t[i].kind == bflog.lex.Kind.Class && w == "class" { if class_unit(f, extents, l, i, end) is .Some(u) { declare(f, extents, mut file, [u.name.clone()], i + 2, end); out.units.push(move u) }; continue }
+        if (w == "type" || w == "interface" || w == "enum" || w == "namespace") && f.is_name(i + 1) { declare(f, extents, mut file, [f.word(i + 1)], i + 2, end); continue }
+        if w != "const" && w != "let" && w != "var" { continue }
+        if f.word(i + 1) == "enum" { declare(f, extents, mut file, [f.word(i + 2)], i + 3, end); continue }
+        // `const a = 1, b = 2`
+        let at = i + 1
+        for cut in f.cuts(i + 1, end) {
+            let s = at
+            at = cut + 1
+            if s >= cut { continue }
+            let is = equals(f, s, cut)
+            if is != NONE && f.is_name(s) && function_at(f, extents, is + 1) != NONE { file.add(bflog.cohesion.Member { name: f.word(s), line: f.t[s].line, uses: free(f, extents, s + 1, cut), said: [] }); continue }
+            let names: Vec<str> = []
+            for n in f.names(s, std.num.min(f.past(s), cut)) { names.push(f.word(n)) }
+            declare(f, extents, mut file, names.view_of(), f.past(s), cut)
+        }
+    }
+    out.units.push(move file)
+    out
+}
+
+/// Notes names that the file declares beside its functions, and what the text in `from..to` that says what they are uses.
+fn declare(f: bflog.purity_web.File, extents: [bflog.params.Extent], mut u: bflog.cohesion.Unit, names: [str], from: u64, to: u64) {
+    let uses = free(f, extents, std.num.min(from, to), to)
+    for n in names { u.state.push(n.clone()); for w in uses { if w != n { u.ties.push((n.clone(), w.clone())) } } }
+}

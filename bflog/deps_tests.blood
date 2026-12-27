@@ -1,0 +1,374 @@
+namespace bflog.tests.deps
+
+fn graph(move files: Vec<(str, str)>) -> bflog.deps.Graph needs { std.tasks.Tasks } {
+    let read: Vec<(str, Option<str>)> = []
+    for (path, text) in move files { read.push((move path, .Some(move text))) }
+    bflog.deps.read(bflog.sort_files(move read))
+}
+
+/// Every link as `a>b:line`, with `types` if it only takes types.
+fn links(move files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    let g = graph(move files)
+    let out: Vec<str> = []
+    for l in g.links { out.push("${g.files[l.from]}>${g.files[l.to]}:${l.line}${if l.types { " types" } else { "" }}") }
+    std.text.join(out, ", ")
+}
+
+/// Files in `x` and `y`: `forth` of x use one of y, and `turned` of y use one of x.
+fn folders(forth: u64, turned: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("s/x/base.ts", ""), ("s/y/base.ts", "")]
+    for i in 0..forth { out.push(("s/x/a$i.ts", "import '../y/base'\n")) }
+    for i in 0..turned { out.push(("s/y/b$i.ts", "import '../x/base'\n")) }
+    out
+}
+
+/// Two files called `index.ts` that use each other.
+fn circle_in(folder: str) -> Vec<(str, str)> { [("$folder/m/index.ts", "import '../n'\nexport const a = 1\nexport const b = 2\n"), ("$folder/n/index.ts", "import '../m'\nexport const c = 1\nexport const d = 2\n")] }
+
+fn no_rules() -> bflog.deps.Rules { bflog.deps.Rules { layers: [] } }
+
+fn rules(text: str) -> bflog.deps.Rules { bflog.deps.rules(text) catch { _ => no_rules() } }
+
+/// The pairs of folders with links against the direction: `s/y>s/x 1/9`.
+fn against(move files: Vec<(str, str)>, r: bflog.deps.Rules) -> str needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for p in bflog.deps.against(graph(move files), r) { out.push("${p.from}>${p.to} ${p.links.len()}/${p.other}${if p.ruled { " rule" } else { "" }}") }
+    std.text.join(out, ", ")
+}
+
+fn knots(move files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    let g = graph(move files)
+    let out: Vec<str> = []
+    for k in bflog.deps.knots(g) { out.push("${k.files.len()} ${bflog.deps.told(g, k.circle.view_of())}${if k.key != bflog.params.NONE { " without ${g.files[k.key]} ${k.left}" } else { "" }}") }
+    std.text.join(out, "; ")
+}
+
+fn change(move before: Vec<(str, str)>, move after: Vec<(str, str)>, r: bflog.deps.Rules) -> str needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for n in bflog.deps.compare(graph(move before), graph(move after), r) { out.push("${n.path}:${n.line} ${n.text}") }
+    std.text.join(out, "; ")
+}
+
+test "web: every way to import another file" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let others = "x"
+        for (code, want) in [
+            ("import b from './b'", "a.ts>b.ts:1"), ("import './b'", "a.ts>b.ts:1"), ("import * as b from \"./b\"", "a.ts>b.ts:1"), ("\nimport {\n  c,\n} from './b'", "a.ts>b.ts:4"),
+            ("export * from './b'", "a.ts>b.ts:1"), ("export { c } from './b'", "a.ts>b.ts:1"), ("export * as c from './b'", "a.ts>b.ts:1"),
+            ("const b = require('./b')", "a.ts>b.ts:1"), ("const b = lazy(() => import('./b'))", "a.ts>b.ts:1"), ("import b = require('./b')", "a.ts>b.ts:1"),
+            ("import c from 'c'; import b from './b'", "a.ts>b.ts:1"),
+            ("import type { B } from './b'", "a.ts>b.ts:1 types"), ("import { type B, type C } from './b'", "a.ts>b.ts:1 types"), ("import type B from './b'", "a.ts>b.ts:1 types"), ("export type { B } from './b'", "a.ts>b.ts:1 types"), ("export type * from './b'", "a.ts>b.ts:1 types"),
+            ("let b: import('./b').default", "a.ts>b.ts:1 types"), ("let b: import('./b').b", "a.ts>b.ts:1 types"), ("type B = import('./b')", "a.ts>b.ts:1 types"), ("import type B = require('./b')", "a.ts>b.ts:1 types"),
+            ("import('./b').then(run)", "a.ts>b.ts:1"), ("const b = (await import('./b')).default", "a.ts>b.ts:1"), ("const b = import(`./b`)", "a.ts>b.ts:1"),
+            ("let b: typeof import('./b')", "a.ts>b.ts:1 types"), ("let b: import('./b').B", "a.ts>b.ts:1 types"),
+            ("import { type B, c } from './b'", "a.ts>b.ts:1"), ("import b, { type B } from './b'", "a.ts>b.ts:1"), ("import type from './b'", "a.ts>b.ts:1"), ("import type, { type B } from './b'", "a.ts>b.ts:1"),
+            // Taken twice, once for more than a type.
+            ("import type { B } from './b'\nimport { c } from './b'", "a.ts>b.ts:2"),
+        ] { assert links([("a.ts", code.clone()), ("b.ts", others.clone())]) == want }
+    }
+}
+
+test "web: what is no import" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for code in ["const b = './b'", "x.import('./b')", "x.require('./b')", "// import './b'", "const s = \"import './b'\"", "export { b }\nconst c = './b'", "export const from = './b'", "import.meta.glob('./b')", "import b from 'b'", "import './a'"] {
+            assert links([("a.ts", code.clone()), ("b.ts", "")]) == ""
+        }
+    }
+}
+
+test "web: which file a path means" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert links([("a.ts", "import './b'"), ("b.ts", ""), ("b/index.ts", "")]) == "a.ts>b.ts:1"
+        assert links([("a.ts", "import './b'"), ("b.js", ""), ("b.tsx", "")]) == "a.ts>b.tsx:1"
+        assert links([("a.ts", "import './b'"), ("b.ts", ""), ("b.tsx", "")]) == "a.ts>b.ts:1"
+        assert links([("a.ts", "import './b.js'"), ("b.ts", "")]) == "a.ts>b.ts:1"
+        // As TypeScript has it.
+        assert links([("a.js", "import './b.js'"), ("b.js", ""), ("b.ts", "")]) == "a.js>b.ts:1"
+        assert links([("a.ts", "import './b'"), ("b.css", "")]) == ""
+        assert links([("a.ts", "import './b'"), ("b.spec.ts", "import './a'")]) == ""
+        // An alias, by the end of the path.
+        assert links([("src/a.ts", "import '~app/ui/b'"), ("src/ui/b.ts", "")]) == "src/a.ts>src/ui/b.ts:1"
+        for start in ["$$app", "@", "#app", ""] { assert links([("src/a.ts", "import '$start/ui/b'"), ("src/ui/b.ts", "")]) == "src/a.ts>src/ui/b.ts:1" }
+        // It may be either.
+        let two = graph([("src/a.ts", "import '~x/b'"), ("src/p/b.ts", ""), ("src/q/b.ts", "")])
+        assert two.links.len() == 0 && two.unclear == 1
+    }
+}
+
+test "web: a package is no file of ours, unless it is ours" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (path, file) in [("fs/promises", "lib/promises.ts"), ("lodash/fp", "math/fp.ts"), ("react-dom/client", "api/client.ts"), ("@acme/ui/button", "components/ui/button.ts"), ("b/c", "b/c.ts"), ("node:fs", "fs.ts")] {
+            assert links([("a.ts", "import '$path'"), (file.clone(), "")]) == ""
+        }
+        let ui = "{\"name\": \"@acme/ui\", \"dependencies\": {\"name\": \"1\"}, \"main\": \"./src/main.ts\", \"exports\": {\".\": {\"types\": \"./dist/main.d.ts\", \"import\": \"./src/main.ts\"}, \"./icons/*\": \"./src/icons/*.tsx\"}}"
+        for (path, file) in [("@acme/ui", "libs/ui/src/main.ts"), ("@acme/ui/icons/x", "libs/ui/src/icons/x.tsx"), ("@acme/ui/src/b", "libs/ui/src/b.ts"), ("@acme/ui/b", "libs/ui/src/b.ts")] {
+            assert links([("a.ts", "import '$path'"), (file.clone(), ""), ("libs/ui/package.json", ui.clone()), ("other/ui/index.ts", "")]) == "a.ts>$file:1"
+        }
+        // The entry point is built, or not named at all.
+        assert links([("a.ts", "import 'ui'"), ("libs/ui/src/index.ts", ""), ("libs/ui/package.json", "{\"name\": \"ui\", \"main\": \"dist/index.js\"}")]) == "a.ts>libs/ui/src/index.ts:1"
+    }
+}
+
+test "web: settings build on others" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // `baseUrl` alone.
+        assert links([("tsconfig.json", "{\"compilerOptions\": {\"baseUrl\": \"src\"}}"), ("src/a.ts", "import 'utils'\nimport 'ui/b'\nimport 'react'"), ("src/utils.ts", ""), ("src/ui/b.ts", "")]) == "src/a.ts>src/utils.ts:1, src/a.ts>src/ui/b.ts:2"
+        // `baseUrl` here, `paths` there.
+        assert links([("tsconfig.base.json", "{\"compilerOptions\": {\"baseUrl\": \".\"}}"), ("web/tsconfig.json", "{\"extends\": \"../tsconfig.base\", \"compilerOptions\": {\"paths\": {\"@lib/*\": [\"lib/*\"]}}}"), ("web/a.ts", "import '@lib/b'"), ("web/lib/b.ts", ""), ("lib/b.ts", "")]) == "web/a.ts>lib/b.ts:1"
+        // The settings of the editor before those of a build. If a path leads nowhere, the next one may.
+        let build = "{\"compilerOptions\": {\"paths\": {\"@/*\": [\"out/*\"]}}}"
+        assert links([("tsconfig.build.json", build.clone()), ("tsconfig.json", build.replace("out", "src")), ("src/a.ts", "import '@/b'"), ("src/b.ts", ""), ("out/b.ts", "")]) == "src/a.ts>src/b.ts:1"
+        assert links([("tsconfig.json", build.clone()), ("tsconfig.app.json", build.replace("out", "src")), ("src/a.ts", "import '@/b'"), ("src/b.ts", "")]) == "src/a.ts>src/b.ts:1"
+        // Two that extend each other.
+        assert links([("tsconfig.json", "{\"extends\": \"./tsconfig.b.json\"}"), ("tsconfig.b.json", "{\"extends\": \"./tsconfig.json\"}"), ("a.ts", "import './b'"), ("b.ts", "")]) == "a.ts>b.ts:1"
+    }
+}
+
+test "web: an alias means what tsconfig says" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let settings = "{ // all of it\n \"compilerOptions\": { \"paths\": { \"~ui/*\": [\"src/components/ui/*\"], \"@acme/ui\": [\"libs/ui/src/index.ts\"], \"@acme/ui/*\": [\"libs/ui/src/*\"] } } }"
+        assert links([("tsconfig.base.json", settings.clone()), ("src/a.ts", "import '~ui/b'"), ("libs/ui/b.ts", ""), ("src/components/ui/b.ts", "")]) == "src/a.ts>src/components/ui/b.ts:1"
+        assert links([("tsconfig.base.json", settings.clone()), ("src/a.ts", "import '@acme/ui'"), ("libs/ui/src/index.ts", ""), ("other/ui/index.ts", "")]) == "src/a.ts>libs/ui/src/index.ts:1"
+        assert links([("tsconfig.base.json", settings), ("src/a.ts", "import '@acme/ui/b'"), ("libs/ui/src/b.ts", ""), ("other/ui/b.ts", "")]) == "src/a.ts>libs/ui/src/b.ts:1"
+        // The paths start at `baseUrl`, in the folder of the file.
+        assert links([("web/tsconfig.json", "{\"compilerOptions\": {\"baseUrl\": \"./src\", \"paths\": {\"@/*\": [\"*\"]}}}"), ("web/src/a.ts", "import '@/b'"), ("web/src/b.ts", ""), ("b.ts", "")]) == "web/src/a.ts>web/src/b.ts:1"
+    }
+}
+
+test "ruby: a constant leads to the file that declares it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert links([("a.rb", "class A\n  def x\n    B.new\n  end\nend\n"), ("b.rb", "class B; end\n")]) == "a.rb>b.rb:3"
+        assert links([("a.rb", "class A < B\nend\n"), ("b.rb", "class B\n  X = 1\nend\n")]) == "a.rb>b.rb:1"
+        assert links([("a.rb", "class A\n  include B\nend\n"), ("b.rb", "module B\n  def x; end\nend\n")]) == "a.rb>b.rb:2"
+        assert links([("a.rb", "puts B::LIMIT\n"), ("b.rb", "module B\n  LIMIT = 1\nend\n")]) == "a.rb>b.rb:1"
+        assert links([("a.rb", "LIMIT = 1\n"), ("b.rb", "puts \"#{LIMIT}\"\n")]) == "b.rb>a.rb:1"
+        assert links([("a.rb", "module M\n  ::LIMIT = 1\nend\n"), ("b.rb", "puts LIMIT\n")]) == "b.rb>a.rb:1"
+        // Used twice, linked once.
+        assert links([("a.rb", "B.x\nB.y\n"), ("b.rb", "class B; end\n")]) == "a.rb>b.rb:1"
+        assert links([("a.rb", "class A\n  A.x\n  String.new\n  x.B\n  y :B\n  {B: 1}\n  # B\n  'B'\nend\n"), ("b.rb", "class B; end\n")]) == ""
+    }
+}
+
+test "ruby: names are looked up from the inside out, then in parents" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let near = "module M\n  class B\n    X = 1\n  end\nend\n"
+        assert links([("m/a.rb", "module M\n  class A\n    B.new\n  end\nend\n"), ("m/b.rb", near.clone()), ("b.rb", "class B; end\n")]) == "m/a.rb>m/b.rb:3"
+        assert links([("m/a.rb", "module M\n  class A\n    ::B.new\n  end\nend\n"), ("m/b.rb", near.clone()), ("b.rb", "class B; end\n")]) == "m/a.rb>b.rb:3"
+        // `M::A` in one go does not look in `M`.
+        assert links([("m/a.rb", "class M::A\n  B.new\nend\n"), ("m/b.rb", near), ("b.rb", "class B; end\n")]) == "m/a.rb>b.rb:2"
+        assert links([("a.rb", "class A < P\n  IN\nend\n"), ("p.rb", "class P\n  def x; end\nend\n"), ("p/in.rb", "class P\n  class IN\n    X = 1\n  end\nend\n")]) == "a.rb>p.rb:1, a.rb>p/in.rb:2"
+    }
+}
+
+test "ruby: a class declared in several files belongs to the one named after it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let split: Vec<(str, str)> = [("a.rb", "Account.x\nAccount::Billing.x\n"), ("app/models/account.rb", "class Account\n  def x; end\nend\n"), ("app/models/concerns/account/billing.rb", "class Account\n  module Billing\n    def y; end\n  end\nend\n")]
+        assert links(split) == "a.rb>app/models/account.rb:1, a.rb>app/models/concerns/account/billing.rb:2"
+        assert links([("a.rb", "GithubAPI.x\n"), ("lib/github_api.rb", "class GithubAPI\n  def x; end\nend\n"), ("lib/more.rb", "class GithubAPI\n  def y; end\nend\n")]) == "a.rb>lib/github_api.rb:1"
+        // Nobody can say which.
+        let either = graph([("a.rb", "B.x\n"), ("c.rb", "class B\n  def x; end\nend\n"), ("d.rb", "class B\n  def y; end\nend\n")])
+        assert either.links.len() == 0 && either.unclear == 1
+        // A folder of names declares nothing.
+        assert links([("a.rb", "M.x\n"), ("m/b.rb", "module M\n  class B\n    def x; end\n  end\nend\n")]) == ""
+        // What is not declared in `B` is made there, but only if `B` is ours. `Lib` is a library that one file adds to.
+        assert links([("a.rb", "B::MADE.x\n"), ("b.rb", "class B\n  def x; end\nend\n")]) == "a.rb>b.rb:1"
+        assert links([("a.rb", "Lib::Thing.x\n"), ("lib/ext/config.rb", "module Lib\n  X = 1\nend\n")]) == ""
+        // Two programs in one repository: the nearer one, or nobody can say.
+        let two: Vec<(str, str)> = [("a/app/user.rb", "class User; end\n"), ("bb/app/user.rb", "class User; end\n"), ("bb/jobs/x.rb", "User.x\n")]
+        assert links(two.clone()) == "bb/jobs/x.rb>bb/app/user.rb:1"
+        two[2] = ("c.rb", "User.x\n")
+        assert links(two) == ""
+        // A gem's class in a file with another name.
+        for lock in ["Gemfile.lock", "web/Gemfile.lock"] {
+            assert links([(lock.clone(), "GEM\n  remote: https://rubygems.org/\n  specs:\n    faraday (2.0)\n      ruby2 (1)\n\nPLATFORMS\n  ruby\n"), ("a.rb", "Faraday::Connection.x\nRuby2::A.x\n"), ("lib/http_retry.rb", "module Faraday\n  class Connection\n    def x; end\n  end\nend\nmodule Ruby2\n  class A; end\nend\n")]) == "a.rb>lib/http_retry.rb:2"
+        }
+        // A constant of ours, set where others get changed.
+        assert links([("a.rb", "puts MAIL\n"), ("config/initializers/constants.rb", "MAIL = 'x'\n")]) == "a.rb>config/initializers/constants.rb:1"
+        // Reopened classes of Ruby and of libraries.
+        assert links([("a.rb", "String.new\n"), ("lib/string.rb", "class String\n  def x; end\nend\n")]) == ""
+        assert links([("a.rb", "raise NameError\n"), ("lib/core_ext/name_error.rb", "class NameError\n  def x; end\nend\n")]) == ""
+        for folder in ["config/initializers", "lib/patches", "lib/extensions", "lib/monkey_patches"] { assert links([("a.rb", "BSON::ObjectId.new\n"), ("$folder/bson_types.rb", "module BSON\n  class ObjectId\n    def x; end\n  end\nend\n")]) == "" }
+        assert links([("a.rb", "NameThing.new\n"), ("lib/monkey_patches/name_thing.rb", "class NameThing\n  def x; end\nend\n")]) == ""
+    }
+}
+
+test "ruby: an association leads to its class" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (line, class) in [("belongs_to :book", "Book"), ("has_many :quizzes", "Quiz"), ("has_many :analyses", "Analysis"), ("has_many :books", "Book"), ("has_many :entries, dependent: :destroy", "Entry"), ("has_many :addresses", "Address"), ("has_many :statuses", "Status"), ("has_many :people", "Person"), ("embeds_one :ssh_key", "SshKey"), ("has_many :x, class_name: 'Book'", "Book"), ("has_many :x, class_name: \"::Book\"", "Book"), ("belongs_to(\n    :x,\n    class_name: 'Book'\n  )", "Book")] {
+            assert links([("a.rb", "class A\n  $line\nend\n"), ("b.rb", "class $class; end\n")]) == "a.rb>b.rb:2"
+        }
+        // Any class may be on the other end.
+        assert links([("a.rb", "class A\n  belongs_to :site, polymorphic: true\nend\n"), ("b.rb", "class Site; end\n")]) == ""
+        // The name is looked up from the inside out here too.
+        assert links([("m/a.rb", "module M\n  class A\n    belongs_to :x, class_name: 'B'\n  end\nend\n"), ("m/b.rb", "module M\n  class B; end\nend\n"), ("b.rb", "class B; end\n")]) == "m/a.rb>m/b.rb:3"
+        // Cut off.
+        assert links([("a.rb", "class A\n  belongs_to :site, class_name:"), ("b.rb", "class Site; end\n")]) == "a.rb>b.rb:2"
+        assert links([("a.rb", "class A\n  def x\n    y.belongs_to :site\n  end\nend\n"), ("b.rb", "class Site; end\n")]) == ""
+    }
+}
+
+test "links against the usual direction, by neighbouring folders" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert against(folders(9, 1), no_rules()) == "s/y>s/x 1/9"
+        // One in ten at most, against at least five.
+        assert against(folders(8, 1), no_rules()) == ""
+        assert against(folders(4, 0), no_rules()) == ""
+        assert against(folders(5, 5), no_rules()) == ""
+        // Links deeper in a folder count for it. A file next to a folder has no folder of its own.
+        let deep = folders(9, 0)
+        deep.push(("s/y/in/c.ts", "import '../../x/in/d'\nimport '../../e'\n"))
+        deep.push(("s/x/in/d.ts", ""))
+        deep.push(("s/e.ts", "import './x/base'\n"))
+        assert against(move deep, no_rules()) == "s/y>s/x 1/9"
+    }
+}
+
+test "the clearest direction comes first" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let all = folders(10, 1)
+        for (path, text) in folders(20, 1) { all.push(("t/$path", text.clone())) }
+        assert against(move all, no_rules()) == "t/s/y>t/s/x 1/20, s/y>s/x 1/10"
+    }
+}
+
+test "rules set the direction" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert against(folders(9, 1), rules("# top first\ns/y\n\ns/x/\n")) == "s/x>s/y 9/1 rule"
+        assert against(folders(9, 1), rules("s/x\ns/y\n")) == "s/y>s/x 1/9 rule"
+        assert against(folders(0, 1), rules("s/x\ns/y\n")) == "s/y>s/x 1/0 rule"
+        // Side by side.
+        assert against(folders(9, 1), rules("s/x s/y\n")) == ""
+        assert against(folders(9, 1), rules("s/x\ts/y\n")) == ""
+        // What the rules say comes before what is only usual, though that is clearer.
+        let both = folders(9, 1)
+        for (path, text) in folders(20, 1) { both.push(("t/$path", text.clone())) }
+        assert against(move both, rules("s/y\ns/x\n")) == "s/x>s/y 9/1 rule, t/s/y>t/s/x 1/20"
+        // One of the two is not in the rules.
+        assert against(folders(9, 1), rules("s/x\ns/z\n")) == "s/y>s/x 1/9"
+        // The nearest folder counts.
+        assert against([("s/x/a.ts", "import './in/b'"), ("s/x/in/b.ts", "import '../a'")], rules("s/x/in\ns/x\n")) == "s/x>s/x/in 1/1 rule"
+        // Written as a path.
+        assert against(folders(0, 1), rules("./s/x\r\n/s/y/\r\n")) == "s/y>s/x 1/0 rule"
+    }
+}
+
+test "rules with a mistake are refused" {
+    assert (try { bflog.deps.rules("a b\nc a\n")?; "read" } catch { bflog.deps.Unclear.Twice { folder } => folder.clone() }) == "a"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let g = graph(folders(1, 0))
+        assert std.text.join(bflog.deps.unknown(g, rules("s/x s/z\ns\n")), ",") == "s/z"
+    }
+}
+
+test "knots are files that lead to each other" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert knots([("a.ts", "import './b'"), ("b.ts", "import './c'"), ("c.ts", "")]) == ""
+        assert knots([("a.ts", "import './b'"), ("b.ts", "\nimport './a'")]) == "2 a.ts:1 -> b.ts:2 -> a.ts"
+        assert knots([("a.ts", "import './b'"), ("b.ts", "import type { A } from './a'")]) == ""
+        // The shortest way round, and what holds the rest together.
+        assert knots([("a.ts", "import './b'\nimport './c'"), ("b.ts", "import './a'"), ("c.ts", "import './d'"), ("d.ts", "import './a'")]) == "4 a.ts:1 -> b.ts:1 -> a.ts without a.ts 1"
+        assert knots([("a.ts", "import './b'"), ("b.ts", "import './a'"), ("x.ts", "import './y'"), ("y.ts", "import './z'"), ("z.ts", "import './x'")]) == "3 x.ts:1 -> y.ts:1 -> z.ts:1 -> x.ts without x.ts 1; 2 a.ts:1 -> b.ts:1 -> a.ts"
+        // `m` holds two groups together, though others have more links.
+        assert knots([
+            ("a1.ts", "import './a2'\nimport './a3'\nimport './m'"), ("a2.ts", "import './a1'\nimport './a3'"), ("a3.ts", "import './a1'\nimport './a2'"),
+            ("b1.ts", "import './b2'\nimport './b3'\nimport './m'"), ("b2.ts", "import './b1'\nimport './b3'"), ("b3.ts", "import './b1'\nimport './b2'"),
+            ("m.ts", "import './a1'\nimport './b1'"),
+        ]) == "7 m.ts:1 -> a1.ts:3 -> m.ts without m.ts 3"
+    }
+}
+
+test "how far files lead, and hubs" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let g = graph([("a.ts", "import './b'"), ("b.ts", "import './c'\nimport './d'"), ("c.ts", "import './b'"), ("d.ts", ""), ("e.ts", "import './b'")])
+        // a and e lead to three, b and c to two, d to none: 10 of 20.
+        assert bflog.deps.spread(g) == 50
+        let hubs = bflog.deps.hubs(g)
+        assert g.files[hubs[0].file] == "b.ts"
+        assert hubs[0].users == 3
+        assert hubs[0].uses == 2
+        assert hubs.len() == 2
+    }
+}
+
+test "since: a new link against the direction" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert change(folders(9, 0), folders(9, 1), no_rules()) == "s/y/b0.ts:1 s/y uses s/x here (s/x/base.ts). 9 links go the other way, and none did this before."
+        assert change(folders(9, 1), folders(9, 1), no_rules()) == ""
+        assert change(folders(18, 1), folders(18, 2), no_rules()) == "s/y/b1.ts:1 s/y uses s/x here (s/x/base.ts). 18 links go the other way, and 1 did this before."
+        // Of two new ones, neither did it before the other.
+        assert change(folders(18, 0), folders(18, 2), no_rules()) == "s/y/b0.ts:1 s/y uses s/x here (s/x/base.ts). 18 links go the other way, and none did this before.; s/y/b1.ts:1 s/y uses s/x here (s/x/base.ts). 18 links go the other way, and none did this before."
+        // The usual direction turned, but this link is old.
+        assert change(folders(3, 1), folders(9, 1), no_rules()) == ""
+        // It is old under another name in the same folder too, by the rules as well.
+        let renamed = folders(9, 0)
+        renamed.push(("s/y/other.ts", "import '../x/base'\n"))
+        assert change(folders(3, 1), move renamed, no_rules()) == ""
+        assert change([("s/x/a.ts", ""), ("s/y/b.ts", "import '../x/a'")], [("s/x/a.ts", ""), ("s/y/c.ts", "import '../x/a'")], rules("s/x\ns/y\n")) == ""
+        assert change(folders(1, 0), folders(1, 1), rules("s/x\ns/y\n")) == "s/y/b0.ts:1 s/y uses s/x here (s/x/base.ts), which the rules put above it."
+        // The same link after the file got another folder's name.
+        let moved = folders(9, 0)
+        moved.push(("s/y/deep/b0.ts", "import '../../x/base'\n"))
+        assert change(folders(9, 1), move moved, no_rules()) == ""
+        // Moved to where the link runs against the direction.
+        let before = folders(9, 0)
+        before.push(("s/x/c.ts", "import './base'\n"))
+        let after = folders(9, 0)
+        after.push(("s/y/c.ts", "import '../x/base'\n"))
+        assert change(move before, move after, no_rules()) == "s/y/c.ts:1 s/y uses s/x here (s/x/base.ts). 9 links go the other way, and none did this before."
+    }
+}
+
+test "since: links against the direction come before circles" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let after = folders(9, 1)
+        after.push(("a.ts", "import './b'"))
+        after.push(("b.ts", "import './a'"))
+        assert change(folders(9, 0), move after, no_rules()) == "s/y/b0.ts:1 s/y uses s/x here (s/x/base.ts). 9 links go the other way, and none did this before.; a.ts:1 This link closes a circle: a.ts -> b.ts -> a.ts"
+    }
+}
+
+/// Whether a circle of `a.ts` with the first of `gone` is no news once it is one with the first of `new`.
+fn followed(move gone: Vec<(str, str)>, move new: Vec<(str, str)>) -> bool needs { std.tasks.Tasks } {
+    let before: Vec<(str, str)> = [("a.ts", "import './b'")]
+    let after: Vec<(str, str)> = [("a.ts", "import './${bflog.paths.bare(new[0].0)}'")]
+    for x in move gone { before.push(move x) }
+    for x in move new { after.push(move x) }
+    let news = change(move before, move after, no_rules())
+    assert news == "" || news.starts_with("a.ts:1 This link closes a circle")
+    news == ""
+}
+
+test "since: which file another one was" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Half of the lines are the same, or a quarter.
+        assert followed([("b.ts", "import './a'\none()\ntwo()\nthree()")], [("c.ts", "import './a'\none()\nfour()\nfive()")])
+        assert !followed([("b.ts", "import './a'\none()\ntwo()\nthree()")], [("c.ts", "import './a'\nsix()\nfour()\nfive()")])
+        // Nothing is the same but the name, and only one has it.
+        assert followed([("b.ts", "import './a'; one()")], [("x/b.ts", "import '../a'; two()")])
+        assert !followed([("b.ts", "import './a'; one()")], [("x/b.ts", "import '../a'; two()"), ("y/b.ts", "three()")])
+        assert !followed([("b.ts", "import './a'; one()"), ("y/b.ts", "three()")], [("x/b.ts", "import '../a'; two()")])
+        assert !followed([("y/b.ts", "three()"), ("b.ts", "import './a'; one()")], [("x/b.ts", "import '../a'; two()")])
+        // Of two that are as alike, the one of the same name.
+        assert !followed([("b.ts", "import './a'\none()\ntwo()"), ("c.ts", "import './a'\none()\ntwo()")], [("x/c.ts", "import '../a'\none()\ntwo()")])
+    }
+}
+
+test "since: a link that closes a circle" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert change([("a.ts", "import './b'"), ("b.ts", "")], [("a.ts", "import './b'"), ("b.ts", "import './a'")], no_rules()) == "b.ts:1 This link closes a circle: b.ts -> a.ts -> b.ts"
+        // It was only types before.
+        assert change([("a.ts", "import './b'"), ("b.ts", "import type { A } from './a'")], [("a.ts", "import './b'"), ("b.ts", "import './a'")], no_rules()) == "b.ts:1 This link closes a circle: b.ts -> a.ts -> b.ts"
+        assert change([("a.ts", "import './b'"), ("b.ts", "")], [("a.ts", "import './b'"), ("b.ts", "import type { A } from './a'")], no_rules()) == ""
+        // Another link between files that were tied already.
+        assert change([("a.ts", "import './b'"), ("b.ts", "import './c'"), ("c.ts", "import './a'")], [("a.ts", "import './b'"), ("b.ts", "import './c'"), ("c.ts", "import './a'\nimport './b'")], no_rules()) == ""
+        // One circle, one entry, though all its links are new, and one for each if there are two.
+        assert change([("a.ts", ""), ("b.ts", "")], [("a.ts", "import './b'"), ("b.ts", "import './a'")], no_rules()) == "a.ts:1 This link closes a circle: a.ts -> b.ts -> a.ts"
+        assert change([], [("a.ts", "import './b'"), ("b.ts", "import './c'"), ("c.ts", "import './a'")], no_rules()) == "a.ts:1 This link closes a circle: a.ts -> b.ts -> c.ts -> a.ts"
+        assert change([], [("a.ts", "import './b'"), ("b.ts", "import './a'"), ("c.ts", "import './d'"), ("d.ts", "import './c'")], no_rules()) == "a.ts:1 This link closes a circle: a.ts -> b.ts -> a.ts; c.ts:1 This link closes a circle: c.ts -> d.ts -> c.ts"
+        // Another language or folder, with more than one file of that name.
+        assert change([("a.js", "import './b'"), ("b.ts", "import './a'")], [("a.ts", "import './b'"), ("b.ts", "import './a'")], no_rules()) == ""
+        assert change(circle_in("old"), circle_in("new"), no_rules()) == ""
+        // Renamed.
+        assert change([("a.ts", "import './b'"), ("b.ts", "import './a'")], [("n/a.ts", "import './b'"), ("n/b.ts", "import './a'")], no_rules()) == ""
+    }
+}

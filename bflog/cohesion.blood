@@ -1,0 +1,296 @@
+/// Whether the methods of a class, or the functions of a file, belong together: which call each other or share a field, and which share nothing with the rest.
+/// What `compare` tells is modeled in `.agents/specs/2026-12-26-bflog-cohesion.qnt`.
+namespace bflog.cohesion
+
+/// A method or function. `uses` are the names in it that may be one of its own class or file, a field as `@a`, and `said` those written as a symbol.
+pub struct Member { pub name: str, pub line: u64, pub uses: Vec<str>, pub said: Vec<str> }
+
+/// The methods of a class, or the functions of a file. `loose` is set for functions without an object: those of a file, whose `name` is empty, and those of a Ruby class itself.
+/// `state` are the names declared beside them. In `ties`, the second name goes wherever the first is used.
+/// `parts` are the members that links hold together, by number, the largest part first. `links` are the pairs with a link, each with its weight.
+pub struct Unit {
+    pub path: str = "", pub name: str, pub loose: bool, pub line: u64
+    pub members: Vec<Member> = [], pub state: Vec<str> = [], pub ties: Vec<(str, str)> = []
+    pub parts: Vec<Vec<u64>> = [], pub links: Vec<Link> = []
+}
+
+@derive(Copy)
+pub struct Link { pub a: u64, pub b: u64, pub weight: f64 }
+
+/// What a file holds, and the classes and fields that others may share.
+pub struct Part { pub units: Vec<Unit> = [], pub known: bflog.purity.Part }
+
+/// `units` are in the order of the files.
+pub struct Survey { pub files: u64, pub units: Vec<Unit>, pub skipped: Vec<str> }
+
+/// Members with more links between them than to others: `inside` and `leaving` count both. The member with the most links inside comes first.
+pub struct Group { pub members: Vec<u64>, pub inside: u64, pub leaving: u64 }
+
+pub struct News { pub path: str, pub line: u64, pub text: str }
+
+const NONE: u64 = bflog.params.NONE
+
+/// From how many methods on it says something that they share nothing.
+pub const MANY: u64 = 8
+
+fn is_constructor(name: str) -> bool { name == "initialize" || name == "constructor" }
+
+/// Adds a member, or what another one of the same name does.
+pub fn Unit.add(mut u: Unit, move m: Member) {
+    if is_constructor(m.name) { return }
+    for i in 0..u.members.len() {
+        if u.members[i].name != m.name { continue }
+        for w in m.uses { u.members[i].uses.push(w.clone()) }
+        for w in m.said { u.members[i].said.push(w.clone()) }
+        return
+    }
+    u.members.push(move m)
+}
+
+/// Sets of nodes that are held together.
+struct Sets { up: Vec<u64> }
+fn Sets.root(mut s: Sets, i: u64) -> u64 { let r = i; while s.up[r] != r { s.up[r] = s.up[s.up[r]]; r = s.up[r] }; r }
+fn Sets.join(mut s: Sets, a: u64, b: u64) { let x = s.root(a); let y = s.root(b); if x < y { s.up[y] = x } else { s.up[x] = y } }
+
+/// The members and fields of a unit by name. A field gets its number when it is first used, after those of the members.
+struct Nodes { members: Map<str, u64>, declared: Map<str, bool>, fields: Map<str, u64>, users: Vec<Vec<u64>> }
+
+fn Nodes.field(mut n: Nodes, name: str) -> u64 {
+    if n.fields.lookup(name) is .Some(k) { return k }
+    let k = n.members.len() + n.users.len()
+    n.fields.insert(name.clone(), k)
+    n.users.push([])
+    k
+}
+
+/// What the name `w` stands for in unit `u`: a member, or a field that it, a parent or a class that includes it declares.
+fn meant(mut n: Nodes, k: bflog.purity.Known, u: Unit, w: str) -> Option<u64> {
+    if w.starts_with("@") { let own = w[1..w.len()].clone(); return .Some(n.field(own)) }
+    if n.members.lookup(w) is .Some(i) { return .Some(i) }
+    let stem = bflog.purity.stem(w)
+    if n.members.lookup(stem) is .Some(i) { return .Some(i) }
+    if n.declared.lookup(w) is .Some(_) { return .Some(n.field(w)) }
+    if n.declared.lookup(stem) is .Some(_) || (u.name.len() > 0 && bflog.purity.has_field(k, u.name, w)) { return .Some(n.field(stem)) }
+    .None
+}
+
+/// Finds the links and parts of `u`. `callers` has what the methods of its parents call.
+fn link(mut u: Unit, k: bflog.purity.Known, callers: [Vec<str>]) {
+    let n = Nodes { members: Map.new(), declared: Map.new(), fields: Map.new(), users: [] }
+    let count = u.members.len()
+    for i in 0..count { n.members.insert(u.members[i].name.clone(), i) }
+    for s in u.state { n.declared.insert(s.clone(), true) }
+    let weights: Map<u64, f64> = Map.new()
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..count {
+        let seen: Map<u64, bool> = Map.new()
+        seen.insert(i, true)
+        for w in 0..u.members[i].uses.len() + u.members[i].said.len() {
+            let own = u.members[i].uses.len()
+            let to = if w < own { meant(mut n, k, u, u.members[i].uses[w]) } else { n.members.lookup(u.members[i].said[w - own]) }
+            let .Some(j) = to else { continue }
+            if seen.lookup(j) is .Some(_) { continue }
+            seen.insert(j, true)
+            if j < count { weigh(mut weights, mut pairs, i, j, 1.0) } else { n.users[j - count].push(i) }
+        }
+    }
+    // `a` and `a=`
+    for i in 0..count { let name = u.members[i].name.clone(); if name.ends_with("=") { if n.members.lookup(name[0..name.len() - 1]) is .Some(j) { weigh(mut weights, mut pairs, i, j, 1.0) } } }
+    for calls in callers {
+        let first = NONE
+        for w in calls { if n.members.lookup(w) is .Some(j) { if first == NONE { first = j } else if first != j { weigh(mut weights, mut pairs, first, j, 1.0) } } }
+    }
+    // What a used field stands for is used too. One that nobody uses leads nowhere.
+    let ties: Vec<(u64, u64)> = []
+    for t in 0..u.ties.len() {
+        let .Some(a) = meant(mut n, k, u, u.ties[t].0) else { continue }
+        let .Some(b) = meant(mut n, k, u, u.ties[t].1) else { continue }
+        if a != b { ties.push((a, b)) }
+    }
+    let live: Vec<bool> = Vec.filled<bool>(count, true)
+    for x in n.users { live.push(x.len() > 0) }
+    let sets = Sets { up: [] }
+    for i in 0..live.len() { sets.up.push(i) }
+    let more = true
+    while more { more = false; for (a, b) in ties { if live[a] && !live[b] { live[b] = true; more = true } } }
+    for (a, b) in ties { if live[a] { sets.join(a, b); if a < count && b < count { weigh(mut weights, mut pairs, a, b, 1.0) } } }
+    for f in 0..n.users.len() {
+        let users = n.users[f].view_of()
+        for i in users { sets.join(i, count + f) }
+        // A field that many use says less about each pair.
+        for a in 0..users.len { for b in a + 1..users.len { weigh(mut weights, mut pairs, users[a], users[b], 1.0 / (users.len - 1).to_f64()) } }
+    }
+    for (a, b) in pairs { sets.join(a, b); u.links.push(Link { a, b, weight: weights.lookup(pair(a, b)) ?? 0.0 }) }
+    let at: Map<u64, u64> = Map.new()
+    for i in 0..count {
+        let r = sets.root(i)
+        let p = at.lookup(r) ?? u.parts.len()
+        if p == u.parts.len() { at.insert(r, p); u.parts.push([]) }
+        u.parts[p].push(i)
+    }
+    u.parts.sort_by(by_size)
+}
+
+fn by_size(a: Vec<u64>, b: Vec<u64>) -> std.Ordering { if a.len() != b.len() { if a.len() > b.len() { .Less } else { .Greater } } else if a[0] < b[0] { .Less } else { .Greater } }
+
+/// The number of a pair. No unit has as many members.
+fn pair(a: u64, b: u64) -> u64 { a * 1_000_003 + b }
+
+fn weigh(mut weights: Map<u64, f64>, mut pairs: Vec<(u64, u64)>, i: u64, j: u64, more: f64) {
+    let a = std.num.min(i, j)
+    let b = std.num.max(i, j)
+    let key = pair(a, b)
+    if weights.lookup(key) is .Some(w) { weights.insert(key, w + more) } else { weights.insert(key, more); pairs.push((a, b)) }
+}
+
+/// The groups in the largest part, by how much closer its members are than chance would have it: two groups at a time become one, as long as that sets them further apart from the rest.
+/// This is a guess at where a class could be cut.
+pub fn groups(u: Unit) -> Vec<Group> {
+    if u.parts.len() == 0 { return [] }
+    let n = u.members.len()
+    let of: Vec<u64> = Vec.filled<u64>(n, NONE)
+    for i in u.parts[0] { of[i] = i }
+    let edges: Vec<Link> = []
+    let ends: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    let total = 0.0
+    for l in u.links {
+        if of[l.a] == NONE { continue }
+        edges.push(l)
+        ends[l.a] += l.weight
+        ends[l.b] += l.weight
+        total += l.weight
+    }
+    while true {
+        let best = NONE
+        let gain = 0.000000001
+        for e in 0..edges.len() {
+            let g = edges[e].weight / total - ends[edges[e].a] * ends[edges[e].b] / (2.0 * total * total)
+            if g > gain { gain = g; best = e }
+        }
+        if best == NONE { break }
+        let keep = edges[best].a
+        let gone = edges[best].b
+        for i in 0..n { if of[i] == gone { of[i] = keep } }
+        ends[keep] += ends[gone]
+        // Its links are now those of the other.
+        let at: Vec<u64> = Vec.filled<u64>(n, NONE)
+        let left: Vec<Link> = []
+        for e in edges {
+            let a = if e.a == gone { keep } else { e.a }
+            let b = if e.b == gone { keep } else { e.b }
+            if a == b { continue }
+            if a != keep && b != keep { left.push(e); continue }
+            let other = if a == keep { b } else { a }
+            if at[other] == NONE { at[other] = left.len(); left.push(Link { a: std.num.min(a, b), b: std.num.max(a, b), weight: e.weight }) } else { left[at[other]] = Link { weight: left[at[other]].weight + e.weight, ..left[at[other]] } }
+        }
+        edges = move left
+    }
+    let all: Vec<Vec<u64>> = []
+    for _ in 0..n { all.push([]) }
+    for i in u.parts[0] { all[of[i]].push(i) }
+    let inside: Vec<u64> = Vec.filled<u64>(n, 0)
+    let leaving: Vec<u64> = Vec.filled<u64>(n, 0)
+    let near: Vec<u64> = Vec.filled<u64>(n, 0)
+    for l in u.links { if of[l.a] == NONE { continue }; if of[l.a] == of[l.b] { inside[of[l.a]] += 1; near[l.a] += 1; near[l.b] += 1 } else { leaving[of[l.a]] += 1; leaving[of[l.b]] += 1 } }
+    let out: Vec<Group> = []
+    for g in 0..n { if all[g].len() > 0 { out.push(Group { members: all[g].clone(), inside: inside[g], leaving: leaving[g] }) } }
+    out.sort_by(|a: Group, b: Group| -> std.Ordering { by_size(a.members, b.members) })
+    for g in 0..out.len() { out[g].members.sort_by(|a: u64, b: u64| -> std.Ordering { if near[a] != near[b] { if near[a] > near[b] { .Less } else { .Greater } } else if a < b { .Less } else { .Greater } }) }
+    out
+}
+
+fn read_file(s: bflog.Source) -> Part { if s.lang.web() { bflog.cohesion_web.read(s.text, s.lang) } else { bflog.cohesion_ruby.read(s.text, s.lang) } }
+
+pub fn read(files: bflog.Files) -> Survey needs { std.tasks.Tasks } {
+    let ids: Vec<u64> = []
+    for s in files.scored { if bflog.is_ours(s.path) { ids.push(s.id) } }
+    let parts = std.tasks.par_map_dynamic(ids.view_of(), 8, { id => read_file(files.scored[id]) })
+    let out = Survey { files: ids.len(), units: [], skipped: bflog.unread(files) }
+    let known: Vec<bflog.purity.Part> = []
+    let f: u64 = 0
+    for part in move parts {
+        let Part { units, known: k } = move part
+        known.push(move k)
+        for u in move units { let x = move u; if x.members.len() == 0 { continue }; x.path = files.scored[ids[f]].path.clone(); out.units.push(move x) }
+        f += 1
+    }
+    let k = bflog.purity.classes(known.view_of())
+    // What each method of a class calls, for the classes that build on it.
+    let calls: Map<str, Vec<Vec<str>>> = Map.new()
+    for u in out.units { if u.name.len() > 0 && !u.loose { let list: Vec<Vec<str>> = calls.remove(bflog.purity.own(u.name)) ?? []; for m in u.members { list.push(m.uses.clone()) }; calls.insert(bflog.purity.own(u.name), move list) } }
+    for i in 0..out.units.len() {
+        let callers: Vec<Vec<str>> = []
+        if out.units[i].name.len() > 0 && !out.units[i].loose {
+            let line = bflog.purity.parents_of(k, out.units[i].name)
+            for x in line[1..] { if calls.lookup(x) is .Some(list) { for c in list { callers.push(c.clone()) } } }
+        }
+        link(mut out.units[i], k, callers.view_of())
+    }
+    out
+}
+
+/// What a class is found by after a change: its name wherever it is in Ruby, and its file besides in JavaScript.
+fn key(u: Unit) -> str { if u.name.len() == 0 { u.path.clone() } else { "${if bflog.calls.is_ruby(u.path) { "" } else { u.path.clone() }}${if u.loose { "." } else { "#" }}${u.name}" } }
+
+fn far(a: u64, b: u64) -> u64 { std.num.max(a, b) - std.num.min(a, b) }
+
+/// The field that `a`, `a?` and `a=` are about.
+fn field_of(name: str) -> str { let end = if name.ends_with("=") { name.len() - 1 } else { name.len() }; let base = name[0..end].clone(); bflog.purity.stem(base) }
+
+/// Whether a part is about one field, as every single method is.
+fn is_field(u: Unit, part: [u64]) -> bool { for i in part { if field_of(u.members[i].name) != field_of(u.members[part[0]].name) { return false } }; true }
+
+/// `a`, `a and b`, `a, b and c`
+fn told(names: [str]) -> str {
+    let out = names[0].clone()
+    for i in 1..names.len { out = "$out${if i + 1 == names.len { " and " } else { ", " }}${names[i]}" }
+    out
+}
+
+/// The parts of a class that a change added, whose methods share nothing with the others.
+/// A part that is gone as a whole may be one of them by another name, so each takes the one with it that is closest in size.
+pub fn compare(before: Survey, after: Survey) -> Vec<News> {
+    let old: Map<str, bool> = Map.new()
+    for u in before.units { old.insert(key(u), true); for m in u.members { old.insert("${key(u)}|${m.name}", true) } }
+    let now: Map<str, bool> = Map.new()
+    for u in after.units { for m in u.members { now.insert("${key(u)}|${m.name}", true) } }
+    // How many methods each of them had.
+    let gone: Map<str, Vec<u64>> = Map.new()
+    for u in before.units {
+        for p in u.parts {
+            let left = is_field(u, p.view_of())
+            for i in p { if now.lookup("${key(u)}|${u.members[i].name}") is .Some(_) { left = true } }
+            if !left { let sizes: Vec<u64> = gone.remove(key(u)) ?? []; sizes.push(p.len()); gone.insert(key(u), move sizes) }
+        }
+    }
+    let out: Vec<News> = []
+    for u in after.units {
+        if old.lookup(key(u)) is .None { continue }
+        // The largest part with a method from before.
+        let core: u64 = 0
+        let fresh: Vec<u64> = []
+        for p in 0..u.parts.len() {
+            let new = true
+            for i in u.parts[p] { if old.lookup("${key(u)}|${u.members[i].name}") is .Some(_) { new = false } }
+            if !new { core = std.num.max(core, u.parts[p].len()) } else if u.parts[p].len() > 1 && !is_field(u, u.parts[p].view_of()) { fresh.push(p) }
+        }
+        let told_of: Vec<u64> = []
+        for p in fresh { let rest = u.members.len() - u.parts[p].len(); if rest >= MANY && core * 2 >= rest { told_of.push(p) } }
+        let sizes: Vec<u64> = gone.remove(key(u)) ?? []
+        while sizes.len() > 0 && told_of.len() > 0 {
+            let size = sizes.pop() ?? 0
+            let best: u64 = 0
+            for k in 1..told_of.len() { if far(u.parts[told_of[k]].len(), size) < far(u.parts[told_of[best]].len(), size) { best = k } }
+            let _ = told_of.remove(best) ?? 0
+        }
+        gone.insert(key(u), move sizes)
+        for p in told_of {
+            let part = u.parts[p].view_of()
+            let rest = u.members.len() - part.len
+            let names: Vec<str> = []
+            for i in part { names.push(u.members[i].name.clone()) }
+            out.push(News { path: u.path.clone(), line: u.members[part[0]].line, text: "${told(names.view_of())} share nothing with the other $rest ${if u.name.len() > 0 { "methods of ${u.name}" } else { "functions of the file" }}" })
+        }
+    }
+    out
+}

@@ -1,0 +1,152 @@
+/// What `purity`, `deps`, `paths` and `cohesion` print, as a whole.
+namespace bflog.tests.reports
+
+/// A file without text could not be read.
+fn files(move list: Vec<(str, Option<str>)>) -> bflog.Files { bflog.sort_files(move list) }
+
+fn some(text: str) -> Option<str> { .Some(text.clone()) }
+
+test "files that were not read are named, but no tests" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let f = files([("a.rb", some("class A\n  def a = 1\nend")), ("b.rb", .None), ("c.min.js", some("x")), ("spec/d_spec.rb", .None), ("e.test.ts", .None), ("f.go", .None)])
+        let left = "b.rb c.min.js"
+        assert std.text.join(bflog.purity.find(f).skipped, " ") == left
+        assert std.text.join(bflog.deps.read(f).skipped, " ") == left
+        assert std.text.join(bflog.reach.read(f).skipped, " ") == left
+        assert std.text.join(bflog.cohesion.read(f).skipped, " ") == left
+        // One that a sparse checkout leaves out is not generated.
+        let why = "2 files skipped: generated, minified, not checked out or not UTF-8. --json lists them.\n"
+        let out = std.bytes.Bytes.new()
+        bflog.purity_table(mut out, 5, bflog.purity.find(f))
+        assert out.to_str()?.contains(why)
+        let deps = std.bytes.Bytes.new()
+        bflog.deps_news(mut deps, 5, bflog.deps.read(f), [])
+        assert deps.to_str()?.contains(why)
+        let paths = std.bytes.Bytes.new()
+        bflog.paths_table(mut paths, 5, bflog.reach.read(f))
+        assert paths.to_str()?.contains(why)
+        let cohesion = std.bytes.Bytes.new()
+        bflog.cohesion_table(mut cohesion, 5, bflog.cohesion.read(f))
+        assert cohesion.to_str()?.contains(why)
+    }
+}
+
+/// Eight functions that use one value, and what else the file has.
+fn eight(rest: str) -> str { "const x = 1\nfunction a() { x }\nfunction b() { x }\nfunction c() { x }\nfunction d() { x }\nfunction e() { x }\nfunction f() { x }\nfunction g() { x }\nfunction h() { x }\n$rest\n" }
+
+test "cohesion --since counts parts, of classes and of files" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let before = bflog.cohesion.read(files([("a.ts", some(eight("")))]))
+        let after = bflog.cohesion.read(files([("a.ts", some(eight("function p() { q() }\nfunction q() { r() }\nfunction r() {}")))]))
+        let news = bflog.cohesion.compare(before, after)
+        let out = std.bytes.Bytes.new()
+        bflog.cohesion_news(mut out, 5, after, news.view_of())
+        assert out.to_str()? == "1 files in Ruby, JavaScript and TypeScript, without tests\n\nNew parts of a large class or file that share no field and no call with the rest: 1\n  a.ts:10  p, q and r share nothing with the other 8 functions of the file\n"
+    }
+}
+
+fn text(out: std.bytes.Bytes) -> str { out.to_str() catch { _ => "" } }
+
+/// `forth` files of x use y, and `turned` of y use x.
+fn folders(forth: u64, turned: u64) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = [("s/x/base.ts", some("")), ("s/y/base.ts", some(""))]
+    for i in 0..forth { out.push(("s/x/a$i.ts", some("import '../y/base'\n"))) }
+    for i in 0..turned { out.push(("s/y/b$i.ts", some("import type { A } from '../x/base'\n"))) }
+    out
+}
+
+fn no_rules() -> bflog.deps.Rules { bflog.deps.Rules { layers: [] } }
+
+test "deps prints directions, knots and hubs" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let all = folders(9, 1)
+        for (path, code) in [("a.ts", "import './b'\nimport './c'"), ("b.ts", "import './a'"), ("c.ts", "import './a'"), ("d.ts", "import './a'")] { all.push((path.clone(), some(code))) }
+        let g = bflog.deps.read(files(move all))
+        let table = std.bytes.Bytes.new()
+        bflog.deps_table(mut table, 5, g, no_rules())
+        assert text(table) == "16 files in Ruby, JavaScript and TypeScript, without tests, and 15 links between them\nOn average a file leads to 8% of the others, directly or through others.\n\n1 link against the usual direction\n  s/y -> s/x: 1, against 9 the other way\n      s/y/b0.ts:1 -> s/x/base.ts  types only\n\n1 knot: files that all lead to each other, imports of types left out\n  3 files. Without a.ts it comes apart\n      a.ts:1 -> b.ts:1 -> a.ts\n\nHubs: files with the most links in and out\n  used by 3, uses 2  a.ts\n  used by 1, uses 1  b.ts\n  used by 1, uses 1  c.ts\n"
+        let json = std.bytes.Bytes.new()
+        bflog.deps_json(mut json, bflog.deps.read(files([("x/a.ts", some("import '../y/b'\nimport './c'")), ("x/c.ts", some("import './a'")), ("x/d.ts", some("import './a'\nimport '../y/b'")), ("y/b.ts", some("import '../x/a'"))])), bflog.deps.Rules { layers: [["x"], ["y"]] })
+        assert text(json) == "{\"version\":\"bflog/1\",\"files\":4,\"unclear\":0,\"spread\":75,\"skipped\":[],\"against\":[{\"from\":\"y\",\"to\":\"x\",\"otherWay\":2,\"byRules\":true,\"links\":[{\"path\":\"y/b.ts\",\"line\":1,\"to\":\"x/a.ts\",\"typesOnly\":false}]}],\"knots\":[{\"files\":[\"x/a.ts\",\"x/c.ts\",\"y/b.ts\"],\"without\":{\"path\":\"x/a.ts\",\"largestLeft\":1},\"circle\":[{\"path\":\"x/a.ts\",\"line\":1,\"to\":\"y/b.ts\",\"typesOnly\":false},{\"path\":\"y/b.ts\",\"line\":1,\"to\":\"x/a.ts\",\"typesOnly\":false}]}],\"hubs\":[{\"path\":\"x/a.ts\",\"usedBy\":3,\"uses\":2},{\"path\":\"y/b.ts\",\"usedBy\":2,\"uses\":1},{\"path\":\"x/c.ts\",\"usedBy\":1,\"uses\":1}],\"links\":[{\"path\":\"x/a.ts\",\"line\":1,\"to\":\"y/b.ts\",\"typesOnly\":false},{\"path\":\"x/a.ts\",\"line\":2,\"to\":\"x/c.ts\",\"typesOnly\":false},{\"path\":\"x/c.ts\",\"line\":1,\"to\":\"x/a.ts\",\"typesOnly\":false},{\"path\":\"x/d.ts\",\"line\":1,\"to\":\"x/a.ts\",\"typesOnly\":false},{\"path\":\"x/d.ts\",\"line\":2,\"to\":\"y/b.ts\",\"typesOnly\":false},{\"path\":\"y/b.ts\",\"line\":1,\"to\":\"x/a.ts\",\"typesOnly\":false}]}\n"
+    }
+}
+
+test "deps --since prints links and circles, each by its name" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let all = folders(9, 1)
+        for (path, code) in [("a.ts", "import './b'"), ("b.ts", "import './a'")] { all.push((path.clone(), some(code))) }
+        let after = bflog.deps.read(files(move all))
+        let news = bflog.deps.compare(bflog.deps.read(files(folders(9, 0))), after, no_rules())
+        let list = std.bytes.Bytes.new()
+        bflog.deps_news(mut list, 5, after, news.view_of())
+        assert text(list) == "14 files in Ruby, JavaScript and TypeScript, without tests, and 12 links between them\n\nNew links against the direction: 1\n  s/y/b0.ts:1  s/y uses s/x here (s/x/base.ts). 9 links go the other way, and none did this before.\n\nNew links that close a circle: 1\n  a.ts:1  This link closes a circle: a.ts -> b.ts -> a.ts\n"
+        let sarif = std.bytes.Bytes.new()
+        bflog.deps_news_json(mut sarif, after, news.view_of())
+        assert text(sarif) == "{\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"bflog\",\"version\":\"bflog/1\"}},\"results\":[{\"ruleId\":\"dependency-direction\",\"level\":\"note\",\"message\":{\"text\":\"s/y uses s/x here (s/x/base.ts). 9 links go the other way, and none did this before.\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"s/y/b0.ts\"},\"region\":{\"startLine\":1}}}]},{\"ruleId\":\"dependency-circle\",\"level\":\"note\",\"message\":{\"text\":\"This link closes a circle: a.ts -> b.ts -> a.ts\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"a.ts\"},\"region\":{\"startLine\":1}}}]}],\"properties\":{\"skipped\":[]}}]}\n"
+    }
+}
+
+const MODELS: str = "class Account\n  belongs_to :type\n  def tier = type.slug\nend\nclass Type\n  field :slug\n  field :paid\nend\n"
+
+/// `n` files that read the type of an account, and one that has `last`.
+fn readers(n: u64, last: str) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = [("a.rb", some(MODELS)), ("z.rb", some(last))]
+    for i in 0..n { out.push(("r$i.rb", some("account.type.slug"))) }
+    out
+}
+
+test "paths prints objects from five files on, and shortcuts" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let five = std.bytes.Bytes.new()
+        bflog.paths_table(mut five, 5, bflog.reach.read(files(readers(4, "account.type.paid"))))
+        assert text(five) == "6 files in Ruby, JavaScript and TypeScript, without tests\n\n1 object that 5 files or more reach through, and what they use behind it\n  account.type  5 files, 5 places, 2 names: slug 4, paid 1\n\n4 places in Ruby that spell out a path with a shortcut\n  account.type.slug: account.tier does this, a.rb:3\n      r0.rb:1\n      r1.rb:1\n      r2.rb:1\n      r3.rb:1\n"
+        let four = std.bytes.Bytes.new()
+        bflog.paths_table(mut four, 5, bflog.reach.read(files(readers(4, ""))))
+        assert text(four).contains("\n0 objects that 5 files or more reach through")
+    }
+}
+
+test "paths --since prints places and names, each by its name" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let after = bflog.reach.read(files(readers(10, "account.type.paid\naccount.type.slug")))
+        let news = bflog.reach.compare(bflog.reach.read(files(readers(10, ""))), after)
+        let list = std.bytes.Bytes.new()
+        bflog.paths_news(mut list, 5, after, news.view_of())
+        assert text(list) == "12 files in Ruby, JavaScript and TypeScript, without tests\nCounted over the whole repository: code that moved, or took the place of the same path elsewhere, is not new.\n\nNew places that pass by a shortcut: 1\n  z.rb:2  spells out account.type.slug, which account.tier does (a.rb)\n\nNew things used behind an object that many files reach through: 1\n  z.rb:1  first to use paid behind account.type, which 10 files already reach through\n"
+        let sarif = std.bytes.Bytes.new()
+        bflog.paths_news_json(mut sarif, after, news.view_of())
+        assert text(sarif) == "{\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"bflog\",\"version\":\"bflog/1\"}},\"results\":[{\"ruleId\":\"path-shortcut\",\"level\":\"note\",\"message\":{\"text\":\"spells out account.type.slug, which account.tier does (a.rb)\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"z.rb\"},\"region\":{\"startLine\":2}}}]},{\"ruleId\":\"path-reach\",\"level\":\"note\",\"message\":{\"text\":\"first to use paid behind account.type, which 10 files already reach through\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"z.rb\"},\"region\":{\"startLine\":1}}}]}],\"properties\":{\"skipped\":[]}}]}\n"
+    }
+}
+
+/// A class with `n` methods that share a field, and what else it has.
+fn class(n: u64, rest: str) -> str { let out = "class A\n  field :x\n"; for i in 0..n { out = "$out  def m$i = x\n" }; "$out$rest\nend\n" }
+
+test "cohesion prints parts, and groups from thirty methods on" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let rest = "  def p = q\n  def q = 1\n  def alone = 1\n  def self.k = 1"
+        let small = std.bytes.Bytes.new()
+        bflog.cohesion_table(mut small, 5, bflog.cohesion.read(files([("a.rb", some(class(6, rest))), ("b.ts", some(eight("function z() {}")))])))
+        assert text(small) == "2 files in Ruby, JavaScript and TypeScript, without tests\n\n1 of 1 classes with 8 methods or more have parts, of two or more, that share no field and no call with the rest\n  A  a.rb:1\n      6 of 9 belong together, 1 stand alone. Parts of their own:\n        2  p, q, line 9\n\n0 of 1 files and Ruby classes with 8 functions or more that need no object have parts, of two or more, that share no field and no call with the rest\n\nA guess: groups in 0 classes and files where 30 methods or more hang together, by the links inside each and those that leave it\n"
+        let big = std.bytes.Bytes.new()
+        bflog.cohesion_table(mut big, 5, bflog.cohesion.read(files([("a.rb", some(class(30, "")))])))
+        assert text(big).contains("\nA guess: groups in 1 classes and files where 30 methods or more hang together, by the links inside each and those that leave it\n  A  a.rb:1, 30 of 30 methods\n       30  435 inside, 0 leave: m0, m1, m2, m3, m4, m5, ...\n")
+        let below = std.bytes.Bytes.new()
+        bflog.cohesion_table(mut below, 5, bflog.cohesion.read(files([("a.rb", some(class(29, "")))])))
+        assert text(below).contains("\nA guess: groups in 0 classes")
+    }
+}
+
+test "cohesion for machines says what each list is about" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert bflog.parse(["cohesion", "--since", "main", "a"]) is .Some(_)
+        let json = std.bytes.Bytes.new()
+        bflog.cohesion_json(mut json, bflog.cohesion.read(files([("a.rb", some("class A\n  def a = b\n  def b = 1\n  def self.k = 1\nend")), ("b.ts", some("function a() {}"))])))
+        assert text(json) == "{\"version\":\"bflog/1\",\"files\":2,\"skipped\":[],\"units\":[{\"path\":\"a.rb\",\"name\":\"A\",\"line\":1,\"kind\":\"class\",\"methods\":2,\"parts\":[[{\"name\":\"a\",\"line\":2},{\"name\":\"b\",\"line\":3}]]},{\"path\":\"a.rb\",\"name\":\"A\",\"line\":1,\"kind\":\"class itself\",\"methods\":1,\"parts\":[[{\"name\":\"k\",\"line\":4}]]},{\"path\":\"b.ts\",\"name\":\"\",\"line\":1,\"kind\":\"file\",\"methods\":1,\"parts\":[[{\"name\":\"a\",\"line\":1}]]}]}\n"
+        let after = bflog.cohesion.read(files([("a.rb", some(class(8, "  def p = q\n  def q = 1")))]))
+        let news = bflog.cohesion.compare(bflog.cohesion.read(files([("a.rb", some(class(8, "")))])), after)
+        let sarif = std.bytes.Bytes.new()
+        bflog.cohesion_news_json(mut sarif, after, news.view_of())
+        assert text(sarif) == "{\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"bflog\",\"version\":\"bflog/1\"}},\"results\":[{\"ruleId\":\"class-cohesion\",\"level\":\"note\",\"message\":{\"text\":\"p and q share nothing with the other 8 methods of A\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"a.rb\"},\"region\":{\"startLine\":11}}}]}],\"properties\":{\"skipped\":[]}}]}\n"
+    }
+}

@@ -1,0 +1,895 @@
+/// Functions, classes, constants, types and files that no live code reaches by name.
+namespace bflog.unused
+
+@derive(Copy, Eq)
+pub enum Verdict { Unused, TestsOnly, Doubtful }
+
+/// `why` says what could still use a doubtful one, or which unused code uses another. All but functions say what they are: `class A`, `constant B`.
+/// `within` names the classes and functions around it.
+pub struct Finding { pub path: str, pub name: str, pub line: u64, pub verdict: Verdict, pub why: str, pub within: str = "" }
+
+/// Something the search looked at. `unused` also holds for what is in an unused class or file, which is not reported by itself.
+pub struct Known { pub path: str, pub name: str, pub unused: bool, pub within: str }
+
+pub struct Survey { pub found: Vec<Finding>, pub known: Vec<Known> }
+
+/// A class, and each class, interface or trait it builds on as it is written: `A::B`.
+pub struct Class { pub name: str, pub parents: Vec<str> }
+
+/// A class as the code in `from` names it. `from` is the full name of the class around it, in Ruby only.
+struct Parent { from: str, name: str, mixin: bool = false }
+
+@derive(Copy, Eq)
+enum Kind { Function, Class, Constant, File }
+
+/// Something with a name others can use. `word` is the name without Ruby's `?`, `!` or `=`. For a file it is the path.
+/// It takes up the bytes `from..to`, and its name is at `at`. `up` is the one around it in the file, or `NONE`.
+/// `also` holds other words that use it, such as `line_items` for the Rails class `LineItem`.
+/// A constant that `runs` calls code when its file is loaded, so what it uses is used.
+struct Def { word: str, name: str, line: u64, why: str, parents: Vec<Parent>, kind: Kind, from: u64, to: u64, at: u64, up: u64 = bflog.params.NONE, also: Vec<str> = [], runs: bool = false }
+
+/// `keepers` are the classes that may know their subclasses, and `listers` those whose constants are listed.
+/// `asides` are the places of names that are only exported or hidden there.
+struct Found { defs: Vec<Def>, classes: Vec<(str, Vec<Parent>)>, keepers: Vec<str>, listers: Vec<str>, asides: Vec<u64> }
+
+/// The names a file uses, outside its definitions and in each of them, the parts of names it puts together at run time, and the folders it picks files from.
+/// The paths of files count as names. `wholes` are files of which it takes all exports at once.
+struct Uses { free: Vec<u64>, owned: Vec<(u64, u64)>, starts: Vec<str>, ends: Vec<str>, folders: Vec<str>, wholes: Vec<u64> }
+
+enum Mark { Plain, Test, By { text: str } }
+
+/// Called by the language, or by Rails for mail and Sidekiq for batches, not by name.
+const CALLED: [str; 38] = [
+    "main", "init", "initialize", "constructor", "deinit", "subscript", "func",
+    "method_missing", "respond_to_missing", "inherited", "included", "extended", "prepended", "method_added", "const_missing",
+    "inspect", "hash", "eql", "coerce", "marshal_dump", "marshal_load", "initialize_copy", "as_json", "mongoize", "demongoize", "evolve",
+    "toJSON", "toString", "valueOf", "callAsFunction", "wrappedValue", "projectedValue", "buildBlock",
+    "delivering_email", "delivered_email", "on_complete", "on_success", "on_death",
+]
+
+/// Exports that a web framework or a build tool finds by name.
+const EXPORTS: [str; 36] = [
+    "getServerSideProps", "getStaticProps", "getStaticPaths", "getInitialProps", "generateMetadata", "generateStaticParams",
+    "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "loader", "action", "middleware", "handler", "onRequest",
+    "onPreBuild", "onBuild", "onPostBuild", "onSuccess", "onError", "onEnd", "onPreDev", "onDev",
+    "config", "metadata", "viewport", "revalidate", "dynamic", "dynamicParams", "fetchCache", "runtime", "preferredRegion", "maxDuration",
+]
+
+/// Parents that call none of their children's methods.
+const INERT: [str; 5] = ["object", "ABC", "Generic", "Struct", "StandardError"]
+
+/// Parents that do not know the classes that build on them.
+const UNAWARE: [str; 11] = ["BasicObject", "SimpleDelegator", "Data", "Hash", "Array", "Enum", "NamedTuple", "TypedDict", "Protocol", "BaseModel", "NSObject"]
+
+/// Words by which a class gets to know its subclasses. Mongoid stores their names.
+const KEEPS: [str; 6] = ["inherited", "descendants", "subclasses", "__init_subclass__", "__subclasses__", "Mongoid"]
+
+/// Libraries that read no constants of the classes that build on theirs.
+const SILENT: [str; 6] = ["ActionController", "ActionMailer", "ActionCable", "ActiveRecord", "ActiveJob", "ActiveModel"]
+
+/// Libraries whose mixins call no method with an unusual name.
+const QUIET: [str; 8] = ["Mongoid", "ActiveModel", "ActiveSupport", "Dry", "Forwardable", "Singleton", "Enumerable", "Comparable"]
+
+/// Attributes that do not register or export what they mark.
+const ORDINARY: [str; 31] = [
+    "@property", "@staticmethod", "@classmethod", "@abstractmethod", "@cached_property", "@functools.cached_property", "@functools.wraps", "@functools.cache", "@functools.lru_cache", "@contextmanager", "@contextlib.contextmanager",
+    "@dataclass", "@dataclasses.dataclass", "@final", "@unique", "@total_ordering", "@functools.total_ordering",
+    "@Observable", "@MainActor", "@ViewBuilder", "@discardableResult", "@inlinable", "@available",
+    "inline", "must_use", "allow", "expect", "cfg", "doc", "cold", "track_caller",
+]
+
+/// Ruby's own classes. One that is declared again is only reopened.
+const CORE: [str; 45] = [
+    "Array", "BasicObject", "BigDecimal", "Binding", "Class", "Comparable", "Complex", "Data", "Date", "DateTime", "Dir", "Encoding", "Enumerable", "Enumerator", "Exception",
+    "FalseClass", "File", "Float", "GC", "Hash", "IO", "Integer", "Kernel", "Marshal", "MatchData", "Math", "Method", "Module", "NilClass", "Numeric",
+    "Object", "Proc", "Process", "Random", "Range", "Rational", "Regexp", "Set", "StandardError", "String", "Struct", "Symbol", "Thread", "Time", "UnboundMethod",
+]
+/// Where Ruby projects reopen the classes of libraries.
+const REOPENED: [str; 3] = ["core_ext", "monkey_patches", "patches"]
+
+const TEST_FOLDERS: [str; 12] = ["test", "tests", "spec", "specs", "__tests__", "__mocks__", "mocks", "e2e", "cypress", "fixtures", ".storybook", "testdata"]
+/// How the names of test files start, in lower case.
+const TEST_FILES: [str; 7] = ["test_", "tests.py", "conftest.py", "fixtures.ts", "fixtures.js", "fixture.ts", "fixture.js"]
+const TEST_NAMES: [str; 8] = [".test.", ".spec.", ".stories.", ".cy.", "_test.", "Tests.", "test-utils", "Fixtures."]
+const VENDOR_FOLDERS: [str; 4] = ["vendor", "node_modules", "dist", "third_party"]
+
+pub fn is_test(path: str) -> bool {
+    let low = std.text.lower(path)
+    if bflog.paths.in_folder(low, TEST_FOLDERS) { return true }
+    let base = low.len()
+    while base > 0 && low.byte(base - 1) != '/' { base -= 1 }
+    for n in TEST_FILES { if low[base..low.len()].starts_with(n) { return true } }
+    for n in TEST_NAMES { if path.contains(n) { return true } }
+    // `system_test_helper.rb`, not `latest_helper.rb`.
+    if low.contains("_test_helper") || low.contains("/test_helper") { return true }
+    // A Rails app may have a model called `ProductSpec`, and views of stories.
+    let web = if bflog.lex.lang_of(path) is .Some(l) { l.web() } else { false }
+    (web && low.contains("_spec.")) || ((web || low.ends_with(".mdx")) && bflog.paths.in_folder(low, ["stories"]))
+}
+
+fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128 }
+
+/// The part of a function's name that a use has to have, if it is a plain name.
+fn word_of(name: str) -> Option<str> {
+    let n = name.len()
+    while n > 0 && (name.byte(n - 1) == '?' || name.byte(n - 1) == '!' || name.byte(n - 1) == '=') { n -= 1 }
+    if n == 0 { return .None }
+    for i in 0..n { if !is_word(name.byte(i)) { return .None } }
+    .Some(name[0..n].clone())
+}
+
+fn text(src: str, x: bflog.lex.Token) -> str { src[x.start..x.end].clone() }
+
+/// The class that the keyword at token `i` declares, read from its header.
+pub fn class_at(src: str, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang, i: u64) -> Class {
+    let ruby = l.tongue == bflog.lex.RUBY
+    let python = l.tongue == bflog.lex.PYTHON
+    let rust = l.tongue == bflog.lex.RUST
+    let out = Class { name: "", parents: [] }
+    let last = ""
+    let listing = false
+    let angles: u64 = 0
+    let j = i + 1
+    while j < t.len {
+        let x = t[j]
+        let c = x.code
+        if c == 123 || c == 59 || (ruby && (x.first || src[x.start..x.end] == "do")) || (python && (c == 58 || c == 41)) { break }
+        if !ruby && c == 60 { angles += 1; j += 1; continue }
+        if !ruby && angles > 0 {
+            if c == 62 { angles -= 1 }
+            if c == 0x3E3E { angles -= std.num.min(angles, 2) }
+            j += 1
+            continue
+        }
+        let word = src[x.start..x.end]
+        if word == "where" { break }
+        if rust && word == "for" { out.parents.push(std.mem.replace(mut last, "")); j += 1; continue }
+        if (c == 40 && !python) || c == 91 { j = if mate[j] != bflog.scan.NONE { mate[j] + 1 } else { j + 1 }; continue }
+        if python && c == 61 {
+            // `metaclass=A`
+            last = ""
+            while j < t.len && t[j].code != 44 && t[j].code != 41 { j += 1 }
+            continue
+        }
+        let starts = (ruby && c == 60) || (python && c == 40) || (!rust && c == 58) || word == "extends" || word == "implements" || word == "with"
+        if starts || c == 44 {
+            let name = std.mem.replace(mut last, "")
+            if name.len() > 0 { if listing { out.parents.push(move name) } else { out.name = move name } }
+            listing = listing || starts
+        } else if c == 0 && is_word(src.byte(x.start)) {
+            // `A::B`, `a.B`
+            let joined = last.len() > 0 && j > 0 && (t[j - 1].code == 46 || t[j - 1].code == 0x3A3A)
+            last = if joined { "$last${src[t[j - 1].start..t[j - 1].end]}$word" } else { word.clone() }
+        }
+        j += 1
+    }
+    if last.len() > 0 { if listing { out.parents.push(move last) } else { out.name = move last } }
+    out
+}
+
+/// Adds the modules that the Ruby class at token `i` includes.
+pub fn mix_in(src: str, t: [bflog.lex.Token], found: [bflog.scan.Inside], i: u64, mut c: Class) {
+    for m in found {
+        if m.class != i { continue }
+        let j = m.at + 1
+        while j < t.len && !t[j].first {
+            let from = j
+            while j + 2 < t.len && t[j + 1].code == 0x3A3A { j += 2 }
+            let first = src.byte(t[from].start)
+            if first >= 'A' && first <= 'Z' && !bflog.lex.one_of(QUIET, src[t[from].start..t[from].end]) { c.parents.push(src[t[from].start..t[j].end].clone()) }
+            j += 1
+        }
+    }
+}
+
+/// The class keyword in the header `from..to`, or `to`. Ruby's classes open at the keyword itself.
+fn keyword(t: [bflog.lex.Token], from: u64, to: u64) -> u64 {
+    let j = to
+    while j > from && (t[j].kind != bflog.lex.Kind.Class || t[j - 1].code == 46) { j -= 1 }
+    if t[j].kind == bflog.lex.Kind.Class { j } else { to }
+}
+
+/// The class whose keyword is at token `i`, if others can use its name.
+fn class_def(src: str, t: [bflog.lex.Token], l: bflog.lex.Lang, e: bflog.params.Extent, i: u64) -> Option<Def> {
+    if i + 1 >= t.len || !bflog.lex.one_of(["class", "module", "struct", "enum", "actor"], src[t[i].start..t[i].end]) { return .None }
+    // `const a = class B {}` is a value.
+    if l.web() && (src[t[i].start..t[i].end] != "class" || (i > 0 && bflog.lex.one_of(["=", "(", ",", ":", "?", "[", "=>", "return", "new", "&&", "||", "??", "extends"], src[t[i - 1].start..t[i - 1].end]))) { return .None }
+    let n = i + 1
+    while n + 2 < t.len && t[n + 1].code == 0x3A3A { n += 2 }
+    let word = text(src, t[n])
+    if !is_word(src.byte(t[n].start)) || bflog.lex.one_of(["extends", "implements"], word) { return .None }
+    let why = ""
+    if l.web() { for j in e.head..i { if src[t[j].start..t[j].end] == "default" { why = "a default export can be imported under any name" } } }
+    if l.tongue == bflog.lex.RUBY { for end in ["Helper", "Channel", "Mailbox", "Preview"] { if word.ends_with(end) { why = "Rails may load it by its name" } } }
+    if l.tongue == bflog.lex.PYTHON { for j in i..e.body {
+        if src[t[j].start..t[j].end] != "metaclass" { continue }
+        let m = j + 2
+        while m + 1 < e.body && t[m + 1].code != 44 && t[m + 1].code != 41 { m += 1 }
+        if !bflog.lex.one_of(["ABCMeta", "EnumMeta"], src[t[m].start..t[m].end]) { why = "its metaclass may know it" }
+    } }
+    let also = if l.tongue == bflog.lex.RUBY { rails_names(word) } else { [] }
+    .Some(Def { name: "${src[t[i].start..t[i].end]} $word", word: move word, line: t[n].line, why: move why, parents: [], kind: .Class, from: t[i].start, to: t[e.end].end, at: t[n].start, also: move also })
+}
+
+/// What the class at token `i` does or carries by which other code may call it and its functions, such as `@Component marks`.
+fn reached(src: str, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang, funcs: [bflog.params.Extent], e: bflog.params.Extent, i: u64) -> Option<Mark> {
+    if mark(src, t, mate, l, bflog.params.Extent { start: i, ..e }) is .By { text } { return .Some(.By { text: move text }) }
+    if l.tongue != bflog.lex.RUBY { return .None }
+    // `register(:a, self)`
+    for j in e.body + 1..e.end {
+        if src[t[j].start..t[j].end] != "self" || (t[j - 1].code != 40 && t[j - 1].code != 44) || t[j + 1].code == 46 { continue }
+        let within = false
+        for f in funcs { if f.start > e.body && f.start < j && j < f.end { within = true; break } }
+        if !within { return .Some(.Plain) }
+    }
+    .None
+}
+
+/// The classes in this file of which one of `words` is asked: `A.descendants`, or `subclasses` in `A` itself. Asking for one name in quotes does not count.
+fn asked(src: str, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang, classes: [bflog.params.Extent], words: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in 2..t.len {
+        if t[j].kind == bflog.lex.Kind.Text || !bflog.lex.one_of(words, src[t[j].start..t[j].end]) { continue }
+        let arg = if j + 1 < t.len && t[j + 1].code == 40 { j + 2 } else { j + 1 }
+        if src[t[j].start..t[j].end] == "const_get" && arg < t.len && (src.byte(t[arg].start) == ':' || (t[arg].kind == bflog.lex.Kind.Text && !text(src, t[arg]).contains("#{"))) { continue }
+        // `A.descendants`
+        if t[j - 1].code == 46 && bflog.lex.is_upper(src.byte(t[j - 2].start)) { out.push(text(src, t[j - 2])); continue }
+        // The innermost class around it that has a name, which `class << self` has not.
+        let own = ""
+        for e in classes {
+            if e.body >= j || e.end < j { continue }
+            let i = keyword(t, e.head, e.body)
+            if i + 1 < t.len && t[i + 1].code == 0x3C3C { continue }
+            let (_, name) = split(class_at(src, t, mate, l, i).name)
+            if name.len() > 0 { own = move name }
+        }
+        if own.len() > 0 { out.push(move own) }
+    }
+    out
+}
+
+/// `line_item` for `LineItem`
+fn snake(word: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if i > 0 && bflog.lex.is_upper(b) && (!bflog.lex.is_upper(word.byte(i - 1)) || (i + 1 < word.len() && word.byte(i + 1) >= 'a' && word.byte(i + 1) <= 'z')) && word.byte(i - 1) != '_' { out.push_byte('_') }
+        out.push_byte(if bflog.lex.is_upper(b) { b + 32 } else { b })
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// The words from which Rails derives the name of a class: a route, an association, or the class it serves.
+fn rails_names(word: str) -> Vec<str> {
+    for end in ["Serializer", "Policy", "Decorator"] { if word.ends_with(end) && word.len() > end.len() { return [word[0..word.len() - end.len()].clone()] } }
+    let base: str = word
+    for end in ["Controller", "Validator"] { if word.ends_with(end) && word.len() > end.len() { base = word[0..word.len() - end.len()] } }
+    let one = snake(base)
+    let n = one.len()
+    let out: Vec<str> = [plural(one), one.clone()]
+    // `AddressesController` serves `resource :address`.
+    if one.ends_with("ies") { out.push("${one[0..n - 3]}y") }
+    if one.ends_with("es") { out.push(one[0..n - 2].clone()) }
+    if one.ends_with("s") { out.push(one[0..n - 1].clone()) }
+    out
+}
+
+fn plural(one: str) -> str {
+    let n = one.len()
+    for (single, many) in [("person", "people"), ("child", "children"), ("man", "men")] { if one.ends_with(single) { return "${one[0..n - single.len()]}$many" } }
+    for end in ["s", "x", "z", "ch", "sh"] { if one.ends_with(end) { return "${one}es" } }
+    if one.ends_with("y") && n > 1 && !bflog.lex.one_of(["a", "e", "o", "u"], one[n - 2..n - 1]) { return "${one[0..n - 1]}ies" }
+    "${one}s"
+}
+
+/// What a decorator or attribute in front of the function says about it.
+fn mark(src: str, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang, e: bflog.params.Extent) -> Mark {
+    let result: Mark = .Plain
+    if l.tongue == bflog.lex.PYTHON || l.tongue == bflog.lex.SWIFT || l.web() {
+        let j = e.head
+        while j > 0 {
+            let z = j - 1
+            if t[z].code == 41 && mate[z] != bflog.scan.NONE { z = mate[z] }
+            while z > 0 && !t[z].first { z -= 1 }
+            if src.byte(t[z].start) != '@' { break }
+            let last = z
+            while last + 1 < j && t[last + 1].code != 40 { last += 1 }
+            let name = src[t[z].start..t[last].end]
+            if !bflog.lex.one_of(ORDINARY, name) { result = .By { text: name.clone() } }
+            j = z
+        }
+    }
+    if l.tongue == bflog.lex.C { for j in e.head..e.body { if bflog.lex.one_of(["constructor", "destructor"], src[t[j].start..t[j].end]) { return .By { text: text(src, t[j]) } } } }
+    for j in e.head..e.start {
+        if l.tongue != bflog.lex.RUBY && src.byte(t[j].start) == '@' && !bflog.lex.one_of(ORDINARY, src[t[j].start..t[j].end]) { result = .By { text: text(src, t[j]) } }
+        // `#[tokio::test]`
+        if l.tongue == bflog.lex.RUST && t[j].code == 91 && mate[j] != bflog.scan.NONE && j > 0 && src.byte(t[j].start - 1) == '#' {
+            if src[t[mate[j] - 1].start..t[mate[j] - 1].end] == "test" { return .Test }
+            if !bflog.lex.one_of(ORDINARY, src[t[j + 1].start..t[j + 1].end]) { result = .By { text: src[t[j].start - 1..t[mate[j]].end].clone() } }
+        }
+    }
+    result
+}
+
+/// The token that names the function: its own, or the variable or key it is stored in.
+/// None for a function that only borrows a name, such as an argument.
+fn named_at(src: str, t: [bflog.lex.Token], l: bflog.lex.Lang, e: bflog.params.Extent, word: str) -> Option<u64> {
+    // `a = function () {}`
+    let stored = l.web() && e.start > e.head && t[e.start - 1].code == 61
+    if l.web() && t[e.start].kind == bflog.lex.Kind.Fn && !stored {
+        // `f(function a() {})` is a value.
+        if e.place == bflog.params.Place.Value && e.head == e.start { return .None }
+        for j in e.head..e.start { if !bflog.lex.one_of(["export", "default", "async"], src[t[j].start..t[j].end]) { return .None } }
+    }
+    let declared = !stored && (t[e.start].kind == bflog.lex.Kind.Fn || l.bare_methods)
+    // Ruby: the body starts at `def`.
+    if declared { for j in e.start..(if e.body > e.start { e.body } else { e.end + 1 }) {
+        if t[j].kind != bflog.lex.Kind.Text && word_of(src[t[j].start..t[j].end]) is .Some(w) && w == word { return .Some(j) }
+    } }
+    // Swift: `var a: B {`
+    if l.tongue == bflog.lex.SWIFT && !declared { for j in e.start..e.body { if t[j + 1].code == 58 && src[t[j].start..t[j].end] == word { return .Some(j) } } }
+    // `a = function`, `const a: B = () => c` and `a: () => c`
+    if e.start == 0 { return .None }
+    let before = t[e.start - 1].code
+    // Ruby: `a b: -> { c }` passes b.
+    if before == 58 && l.tongue == bflog.lex.RUBY && e.place != bflog.params.Place.Value { return .None }
+    for j in e.head..e.start { if (before == 61 && (t[j + 1].code == 61 || t[j + 1].code == 58) || (before == 58 && j + 2 == e.start)) && src[t[j].start..t[j].end] == word { return .Some(j) } }
+    .None
+}
+
+/// What could call the function without its name being in the code. Empty if nothing in its own file says so.
+fn doubt(src: str, t: [bflog.lex.Token], l: bflog.lex.Lang, e: bflog.params.Extent, at: u64, m: Mark) -> str {
+    if m is .By { text } { return "$text marks it" }
+    // Rust: `mod a { fn b() {} }` is no object.
+    if (e.place == bflog.params.Place.Value && l.tongue != bflog.lex.RUST) || (at > 0 && at < e.start && t[at - 1].code == 46) { return "it is a value of an object" }
+    if l.web() && t[e.start].kind == bflog.lex.Kind.Fn { for j in e.head..e.start { if src[t[j].start..t[j].end] == "default" { return "a default export can be imported under any name" } } }
+    if e.class_to != bflog.params.NONE { for j in e.body..e.end + 1 { if src[t[j].start..t[j].end] == "super" { return "it calls super" } } }
+    if l.tongue == bflog.lex.RUBY && src[t[at].start..t[at].end].starts_with("to_") { return "a library may convert with it" }
+    if l.tongue == bflog.lex.RUBY && e.class_to == bflog.params.NONE { for j in 0..e.start { if src[t[j].start..t[j].end] == "class_eval" { return "class_eval adds it to another class" } } }
+    if l.web() && e.place == bflog.params.Place.Free && e.class_to == bflog.params.NONE && bflog.lex.one_of(EXPORTS, src[t[at].start..t[at].end]) { return "a framework may look for it" }
+    let first = src.byte(t[at].start)
+    if l.tongue == bflog.lex.GO && t[e.start + 1].code == 40 && first >= 'A' && first <= 'Z' { return "an interface from a library may need it" }
+    ""
+}
+
+fn definitions(s: bflog.Source, places: bflog.paths.Layout) -> Found {
+    let src: str = s.text
+    let l = s.lang
+    let toks = bflog.lex.tokens(src, l)
+    let t: [bflog.lex.Token] = toks.view_of()
+    let mate_list = bflog.scan.mates(src, t, l.regex)
+    let mate: [u64] = mate_list.view_of()
+    let r = bflog.scan.scan(src, l, s.id, bflog.scan.NONE)
+    let out = Found { defs: [], classes: [], keepers: [], listers: [], asides: bflog.constants.asides(src, t, mate, l) }
+    if l.tongue == bflog.lex.RUBY || l.tongue == bflog.lex.PYTHON { out.keepers = asked(src, t, mate, l, r.classes.view_of(), KEEPS) }
+    if l.tongue == bflog.lex.RUBY { out.listers = asked(src, t, mate, l, r.classes.view_of(), ["constants", "const_get"]) }
+    if l.web() && !bflog.paths.placed(places, s.path) { out.defs.push(file_def(s.path, src, file_doubt(s.path, src, t))) }
+    let typed = l.tongue != bflog.lex.C && l.tongue != bflog.lex.GO
+    let ruby = l.tongue == bflog.lex.RUBY
+    // Ruby: the full name of the class that each token opens.
+    let full: Map<u64, str> = Map.new()
+    for n in r.nested {
+        let around = full.lookup(n.class) ?? ""
+        let own = class_at(src, t, mate, l, n.at).name
+        full.insert(n.at, if n.at + 1 < t.len && t[n.at + 1].code == 0x3C3C { move around } else if around.len() > 0 { "$around::$own" } else { move own })
+    }
+    for i in 0..t.len {
+        if !typed || t[i].kind != bflog.lex.Kind.Class || (i > 0 && t[i - 1].code == 46) { continue }
+        let (name, parents) = above(src, t, mate, l, r.mixins.view_of(), full, i, true, false)
+        if name.len() > 0 { out.classes.push((move name, move parents)) }
+    }
+    // Why the functions of the class at each token may be called.
+    let members: Map<u64, str> = Map.new()
+    if typed && l.tongue != bflog.lex.RUST { for e in r.classes {
+        let j = keyword(t, e.head, e.body)
+        let .Some(d) = class_def(src, t, l, e, j) else { continue }
+        if reached(src, t, mate, l, r.extents.view_of(), e, j) is .Some(m) {
+            let (it, its) = if m is .By { text } { ("$text marks it", "$text marks its class") } else { ("it hands itself to other code", "its class hands itself to other code") }
+            d.why = move it
+            members.insert(j, move its)
+        }
+        // In Swift and the web languages only a class has a parent that could look for it, and there none does.
+        if ruby || l.tongue == bflog.lex.PYTHON || (l.tongue == bflog.lex.SWIFT && d.name.starts_with("class ")) {
+            let (name, parents) = above(src, t, mate, l, r.mixins.view_of(), full, j, false, true)
+            if ruby && (bflog.lex.one_of(CORE, name) || bflog.paths.in_folder(s.path, REOPENED) || s.path.contains("config/initializers/")) { continue }
+            d.parents = move parents
+        }
+        out.defs.push(move d)
+    } }
+    let seen: Map<u64, bool> = Map.new()
+    for k in 0..r.funcs.len() {
+        let e = r.extents[k]
+        let name: str = r.funcs[k].name
+        let .Some(word) = word_of(name) else { continue }
+        if e.place == bflog.params.Place.Param || bflog.lex.one_of(CALLED, word) || (l.tongue == bflog.lex.C && std.text.lower(word) != word && !has_lower(word)) || (word.starts_with("__") && word.ends_with("__")) { continue }
+        let .Some(at) = named_at(src, t, l, e, word) else { continue }
+        if seen.lookup(at) is .Some(_) { continue }
+        seen.insert(at, true)
+        let m = mark(src, t, mate, l, e)
+        if m is .Test { continue }
+        let parents: Vec<Parent> = []
+        let around = ""
+        if typed && e.class_to != bflog.params.NONE && (e.place == bflog.params.Place.Method || l.tongue == bflog.lex.RUBY) {
+            let j = keyword(t, e.class_from, e.class_to)
+            around = members.lookup(j) ?? ""
+            // In Rust each trait has its own.
+            parents = above(src, t, mate, l, r.mixins.view_of(), full, j, true, l.tongue != bflog.lex.RUST).1
+            // Its mixins matter as much as its parent here.
+            for i in 0..parents.len() { parents[i].mixin = false }
+        }
+        let why = doubt(src, t, l, e, at, m)
+        if why.len() == 0 { why = move around }
+        if why.len() == 0 && l.tongue == bflog.lex.PYTHON && e.class_to == bflog.params.NONE && bflog.paths.is_settings(s.path) { why = "a framework may read it" }
+        out.defs.push(Def { word: move word, name: name.clone(), line: t[at].line, why: move why, parents: move parents, kind: .Function, from: t[e.start].start, to: t[e.end].end, at: t[at].start })
+    }
+    // The settings of a Swift package.
+    if !s.path.ends_with("Package.swift") { for n in bflog.constants.find(src, t, mate, l, r.statements.view_of(), r.extents.view_of()) {
+        if seen.lookup(n.at) is .Some(_) { continue }
+        seen.insert(n.at, true)
+        let word = text(src, t[n.at])
+        let d = Def { name: "${if n.keyword == bflog.params.NONE { "constant" } else { src[t[n.keyword].start..t[n.keyword].end] }} $word", word: word.clone(), line: t[n.at].line, why: "", parents: [], kind: .Constant, from: t[n.from].start, to: t[n.to].end, at: t[n.at].start, runs: n.runs }
+        if typed && n.within.class_to != bflog.params.NONE {
+            let j = keyword(t, n.within.class_from, n.within.class_to)
+            // A mixin may list its constants.
+            d.parents = above(src, t, mate, l, r.mixins.view_of(), full, j, true, l.tongue != bflog.lex.RUST).1
+        }
+        if l.tongue == bflog.lex.PYTHON && (bflog.paths.is_settings(s.path) || word == "default_app_config") { d.why = "a framework may read it" }
+        out.defs.push(move d)
+    } }
+    out.defs.sort_by(|a: Def, b: Def| -> std.Ordering { if a.from < b.from || (a.from == b.from && a.to > b.to) { .Less } else if a.from == b.from && a.to == b.to { .Equal } else { .Greater } })
+    for k in 1..out.defs.len() {
+        let up = k - 1
+        while up != bflog.params.NONE && out.defs[up].to <= out.defs[k].from { up = out.defs[up].up }
+        out.defs[k].up = up
+    }
+    if l.web() { look_for(mut out.defs, bflog.constants.exported(src, t, mate), bflog.paths.routed(places, s.path)) }
+    out
+}
+
+/// Marks what a web framework may look for: an export with a name it knows, and in a file that it loads any export.
+/// A file that holds such a thing, or one with a mark, may be loaded for it.
+fn look_for(mut defs: Vec<Def>, exported: Map<u64, bool>, routed: bool) {
+    for k in 0..defs.len() {
+        let up = defs[k].up
+        let top = up == bflog.params.NONE || defs[up].kind == Kind.File
+        if !top || defs[k].kind == Kind.File { continue }
+        let word = defs[k].word.clone()
+        let shown = exported.lookup(bflog.lex.hash(word)) is .Some(_)
+        let sought = shown && (routed || bflog.lex.one_of(EXPORTS, word)) && defs[k].kind != Kind.Class
+        if sought && defs[k].why.len() == 0 { defs[k].why = "a framework may look for it" }
+        if up == bflog.params.NONE || defs[up].why.len() > 0 { continue }
+        let why = defs[k].why.clone()
+        if sought { defs[up].why = "it exports $word, which a framework may look for" }
+        else if why.ends_with(" marks it") { defs[up].why = "${why[0..why.len() - 9]} marks something in it" }
+    }
+}
+
+/// A file that others import by its path. It holds all that is in it.
+fn file_def(path: str, src: str, move why: str) -> Def {
+    Def { word: path.clone(), name: "file ${bflog.paths.short(path)}", line: 1, why: move why, parents: [], kind: .File, from: 0, to: src.len() + 1, at: bflog.params.NONE }
+}
+
+fn file_doubt(path: str, src: str, t: [bflog.lex.Token]) -> str {
+    if bflog.paths.is_script(path) || src.starts_with("#!") { return "people may run it by hand" }
+    for x in t { if bflog.lex.one_of(["export", "exports"], src[x.start..x.end]) { return "" } }
+    "it exports nothing, so something may run it"
+}
+
+/// The style sheet itself, if others import it by its path.
+fn style(o: bflog.Other, places: bflog.paths.Layout) -> Vec<Def> {
+    if !bflog.paths.is_style(o.path) || o.path.contains(".min.") || bflog.paths.placed(places, o.path) { return [] }
+    [file_def(o.path, o.text, "")]
+}
+
+/// What the class at token `i` builds on, with its mixins if `mixed`. In Ruby, `full` has its full name. If `itself`, its other declarations count too.
+fn above(src: str, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang, mixins: [bflog.scan.Inside], full: Map<u64, str>, i: u64, mixed: bool, itself: bool) -> (str, Vec<Parent>) {
+    let ruby = l.tongue == bflog.lex.RUBY
+    let c = class_at(src, t, mate, l, i)
+    let direct = c.parents.len()
+    if mixed { mix_in(src, t, mixins, i, mut c) }
+    let (_, own) = split(c.name)
+    let name = if ruby { full.lookup(i) ?? "" } else { move own }
+    let out = parents_of(name, move c.parents, direct, ruby)
+    if itself && name.len() > 0 { out.push(Parent { from: "", name: name.clone() }) }
+    (move name, move out)
+}
+
+/// The first `direct` of `parents` are no mixins.
+fn parents_of(name: str, move parents: Vec<str>, direct: u64, ruby: bool) -> Vec<Parent> {
+    let out: Vec<Parent> = []
+    for p in move parents { out.push(Parent { from: if ruby { name.clone() } else { "" }, name: move p, mixin: out.len() >= direct }) }
+    out
+}
+
+fn has_lower(word: str) -> bool {
+    for i in 0..word.len() { if word.byte(i) >= 'a' && word.byte(i) <= 'z' { return true } }
+    false
+}
+
+fn quote(b: u8) -> bool { b == '"' || b == '\'' || b == '`' }
+
+/// Whether a `+` comes next.
+fn added(d: [u8], from: u64) -> bool {
+    let i = from
+    while i < d.len && d[i] == ' ' { i += 1 }
+    i < d.len && d[i] == '+'
+}
+
+/// Whether a `+` comes before the quote at `from`.
+fn joined(d: [u8], from: u64) -> bool {
+    let i = from
+    while i > 0 && d[i - 1] == ' ' { i -= 1 }
+    i > 0 && d[i - 1] == '+'
+}
+
+/// Looks up every word of a text. `names` numbers the names to look for.
+fn uses(d: [u8], src: str, path: str, defs: [Def], asides: [u64], names: Map<u64, u64>, files: bflog.paths.Index) -> Uses {
+    let out = Uses { free: [], owned: [], starts: [], ends: [], folders: [], wholes: [] }
+    let places: Map<u64, bool> = Map.new()
+    for x in defs { places.insert(x.at, true) }
+    for x in asides { places.insert(x, true) }
+    let free: Vec<u64> = []
+    // The definition and the name, in one number that sorts by both.
+    let owned: Vec<u64> = []
+    // The definitions around this place, innermost last.
+    let around: Vec<u64> = []
+    let next_def: u64 = 0
+    let i: u64 = 0
+    while i < d.len {
+        if !is_word(d[i]) { i += 1; continue }
+        let from = i
+        while i < d.len && is_word(d[i]) { i += 1 }
+        if names.lookup(bflog.lex.hash(d[from..i])) is .Some(id) {
+            while next_def < defs.len && defs[next_def].from <= from { around.push(next_def); next_def += 1 }
+            // One that has ended may lie under one that has not begun to end.
+            while around.len() > 0 && defs[around[around.len() - 1]].to <= from { around.truncate(around.len() - 1) }
+            if places.lookup(from) is .None { if around.len() == 0 { free.push(id) } else { owned.push((around[around.len() - 1] << 32) | id) } }
+        }
+        if i - from < 2 || from == 0 || i + 1 >= d.len { continue }
+        let before = d[from - 1]
+        let next = d[i]
+        let filled = next == '{' || next == '%' || ((next == '#' || next == '$') && d[i + 1] == '{')
+        // `"handle_#{a}"`, `'handle_' + a` and C's `handle_##a`: nothing else in the quotes on that side.
+        if (quote(before) && (filled || (quote(next) && (d[i - 1] == '_' || added(d, i + 1))))) || (d[i - 1] == '_' && next == '#' && d[i + 1] == '#') { out.starts.push(src[from..i].clone()) }
+        // `:"#{a}_handler"`, `b + '_handler'` and `b + 'Handler'`
+        let ends = quote(next) || ((next == '?' || next == '!' || next == '=') && quote(d[i + 1]))
+        if ends && ((before == '}' && (d[from] == '_' || bflog.lex.is_upper(d[from]))) || (quote(before) && (d[from] == '_' || (bflog.lex.is_upper(d[from]) && joined(d, from - 1))))) { out.ends.push(src[from..i].clone()) }
+    }
+    let bflog.paths.Links { files: links, folders, wholes } = bflog.paths.links(d, src, path, files)
+    out.folders = move folders
+    out.wholes = move wholes
+    // An import belongs to its whole file, which is the first definition.
+    let whole = defs.len > 0 && defs[0].kind == Kind.File
+    for id in links { if whole { owned.push(id) } else { free.push(id) } }
+    free.sort()
+    for k in 0..free.len() { if k == 0 || free[k] != free[k - 1] { out.free.push(free[k]) } }
+    owned.sort()
+    for k in 0..owned.len() { if k == 0 || owned[k] != owned[k - 1] { out.owned.push((owned[k] >> 32, owned[k] & 0xFFFF_FFFF)) } }
+    out
+}
+
+/// The last two parts of a path: `B` and `C` for `A::B::C`.
+fn split(path: str) -> (str, str) {
+    let space = ""
+    let own = ""
+    let from: u64 = 0
+    for i in 0..path.len() + 1 {
+        if i < path.len() && path.byte(i) != ':' && path.byte(i) != '.' { continue }
+        if i > from { space = std.mem.replace(mut own, path[from..i].clone()) }
+        from = i + 1
+    }
+    (move space, move own)
+}
+
+/// The number of the class that `p` names, if the repository declares it.
+fn declared(classes: Map<str, u64>, p: Parent) -> Option<u64> {
+    // Ruby looks in each namespace around the class, from the inside out.
+    let n = p.from.len()
+    while n > 0 {
+        if classes.lookup("${p.from[0..n]}::${p.name}") is .Some(id) { return .Some(id) }
+        while n > 0 && p.from.byte(n - 1) != ':' { n -= 1 }
+        if n >= 2 { n -= 2 }
+    }
+    if classes.lookup(p.name) is .Some(id) { return .Some(id) }
+    if p.from.len() > 0 { return .None }
+    // Elsewhere `b.C` is ours only if `b` is.
+    let (space, own) = split(p.name)
+    if space.len() > 0 && !bflog.lex.one_of(["super", "crate", "self"], space) && classes.lookup(space) is .None { return .None }
+    classes.lookup(own)
+}
+
+/// The first class above `parents` that could reach what builds on it, and why. `word` is the name of the class, function or constant in question. Only a class can be reached by a parent of ours.
+fn outside(all: Read, parents: [Parent], kind: Kind, word: str) -> Option<str> {
+    let class = kind == Kind.Class
+    let todo: Vec<u64> = []
+    let k: u64 = 0
+    let next: [Parent] = parents
+    while true {
+        for p in next {
+            let (space, own) = split(p.name)
+            if bflog.lex.one_of(INERT, own) { continue }
+            if kind == Kind.Constant && all.listers.lookup(own) is .Some(_) { return .Some("${p.name}, which lists its constants") }
+            // Queues and errors are used by their names.
+            if kind == Kind.Constant && bflog.lex.one_of(SILENT, space) { continue }
+            if kind != Kind.Function && (p.mixin || bflog.lex.one_of(["Struct", "Data"], space) || bflog.lex.one_of(UNAWARE, own) || own.ends_with("Error") || own.ends_with("Exception")) { continue }
+            let .Some(id) = declared(all.classes, p) else { return .Some("${p.name}, which is not in this repository") }
+            if class && own != word && all.keepers.lookup(own) is .Some(_) { return .Some("${p.name}, which may know its subclasses") }
+            let known = false
+            for x in todo { if x == id { known = true; break } }
+            if !known { todo.push(id) }
+        }
+        if k == todo.len() { return .None }
+        next = all.above[todo[k]].view_of()
+        k += 1
+    }
+    .None
+}
+
+fn number(mut names: Map<u64, u64>, word: str) -> u64 {
+    let h = bflog.lex.hash(word)
+    if names.lookup(h) is .Some(id) { return id }
+    let id = names.len()
+    names.insert(h, id)
+    id
+}
+
+/// One entry of `defs` in one file. `up` is the unit around it, or `NONE`.
+@derive(Copy)
+struct Unit { file: u64, def: u64, up: u64, kind: Kind, runs: bool }
+
+/// Unit `u` uses the names `needs[from[u]..from[u + 1]]`, and any of `ways[u]` uses it.
+struct Graph { units: Vec<Unit>, needs: Vec<u64>, from: Vec<u64>, ways: Vec<Vec<u64>> }
+
+/// The names that live code uses, the units that are live, and the constants whose value is made all the same.
+struct Reach { named: Vec<bool>, alive: Vec<bool>, ran: Vec<bool> }
+
+fn need(mut r: Reach, g: Graph, u: u64) { for k in g.from[u]..g.from[u + 1] { r.named[g.needs[k]] = true } }
+
+/// Makes a unit live, and with a class the namespaces around it.
+fn wake(mut r: Reach, g: Graph, u: u64) {
+    let x = u
+    while !r.alive[x] {
+        r.alive[x] = true
+        need(mut r, g, x)
+        let up = g.units[x].up
+        if g.units[x].kind != Kind.Class || up == bflog.params.NONE || g.units[up].kind != Kind.Class { return }
+        x = up
+    }
+}
+
+fn any(marked: [bool], names: [u64]) -> bool {
+    for n in names { if marked[n] { return true } }
+    false
+}
+
+/// Whether using the name of `u` would reach it. What is in an unused function, class or file is out of reach, but a class wakes the namespaces around it.
+fn within_reach(r: Reach, g: Graph, u: u64) -> bool {
+    let x = g.units[u].up
+    if g.units[u].kind == Kind.Class { while x != bflog.params.NONE && g.units[x].kind == Kind.Class { x = g.units[x].up } }
+    x == bflog.params.NONE || r.alive[x]
+}
+
+fn spread(mut r: Reach, g: Graph) {
+    let changed = true
+    while changed {
+        changed = false
+        for u in 0..g.units.len() {
+            if !r.alive[u] && any(r.named.view_of(), g.ways[u].view_of()) && within_reach(r, g, u) { wake(mut r, g, u); changed = true }
+            if g.units[u].runs && !r.alive[u] && !r.ran[u] && within_reach(r, g, u) { r.ran[u] = true; need(mut r, g, u); changed = true }
+        }
+    }
+}
+
+/// The part from which code may put `word` together at run time, or an empty string.
+fn built(word: str, starts: [str], ends: [str]) -> str {
+    for w in ends { if word.ends_with(w) { return w.clone() } }
+    for w in starts { if word.starts_with(w) && (w.ends_with("_") || (word.len() > w.len() && bflog.lex.is_upper(word.byte(w.len())))) { return w.clone() } }
+    ""
+}
+
+/// Whether `v` is `u` or in it.
+fn inside(g: Graph, v: u64, u: u64) -> bool {
+    let x = v
+    while x != bflog.params.NONE && x > u { x = g.units[x].up }
+    x == u
+}
+
+/// `only a and b use it`
+fn only(users: [str]) -> str {
+    if users.len == 1 { return "only ${users[0]} uses it" }
+    if users.len == 2 { return "only ${users[0]} and ${users[1]} use it" }
+    "only ${users[0]}, ${users[1]} and ${users.len - 2} more use it"
+}
+
+/// The name of `d` in a note about another.
+fn shown(d: Def) -> str { match d.kind { .Function => d.name.clone(), .Class => d.word.clone(), .Constant => d.word.clone(), .File => bflog.paths.short(d.word) } }
+
+/// What is around `u` in its file, innermost first.
+fn within(all: Read, g: Graph, u: u64) -> str {
+    let out = ""
+    let x = g.units[u].up
+    while x != bflog.params.NONE {
+        if g.units[x].kind != Kind.File { out = "$out${all.parts[g.units[x].file].defs[g.units[x].def].word}." }
+        x = g.units[x].up
+    }
+    out
+}
+
+/// A file with what it declares and what it uses.
+struct Part { path: str, ruby: bool, defs: Vec<Def>, uses: Uses }
+
+/// All that a graph is made of, and the names that live code and tests use from the start.
+struct Read { parts: Vec<Part>, names: Map<u64, u64>, classes: Map<str, u64>, above: Vec<Vec<Parent>>, keepers: Map<str, bool>, listers: Map<str, bool> }
+
+/// Reads what every file declares, then what each uses of that.
+fn read(files: bflog.Files) -> Read needs { std.tasks.Tasks } {
+    let paths: Vec<str> = []
+    for s in files.scored { paths.push(s.path.clone()) }
+    for o in files.others { paths.push(o.path.clone()) }
+    let places = bflog.paths.layout(paths.view_of())
+    let found = std.tasks.par_map_dynamic(files.scored.view_of(), 8, { s => definitions(s, places) })
+    let names: Map<u64, u64> = Map.new()
+    let targets: Vec<(str, u64)> = []
+    let out = Read { parts: [], names: Map.new(), classes: Map.new(), above: [], keepers: Map.new(), listers: Map.new() }
+    for k in 0..found.len() {
+        for d in found[k].defs {
+            let id = number(mut names, d.word)
+            for w in d.also { number(mut names, w) }
+            if d.kind == Kind.File { targets.push((d.word.clone(), id)) }
+        }
+        if is_test(files.scored[k].path) { continue }
+        for w in found[k].keepers { out.keepers.insert(w.clone(), true) }
+        for w in found[k].listers { out.listers.insert(w.clone(), true) }
+        for (name, parents) in found[k].classes {
+            // Classes that share a name share their parents, so none is missed.
+            let id = out.classes.lookup(name) ?? out.above.len()
+            if id == out.above.len() { out.classes.insert(name.clone(), id); out.above.push([]) }
+            for p in parents { out.above[id].push(Parent { from: p.from.clone(), name: p.name.clone(), mixin: p.mixin }) }
+        }
+    }
+    for o in files.others { for d in style(o, places) { let id = number(mut names, d.word); targets.push((d.word.clone(), id)) } }
+    let manifests: Vec<str> = []
+    for o in files.others { if o.path == "package.json" || o.path.ends_with("/package.json") { manifests.push(o.text.clone()) } }
+    let index = bflog.paths.index(targets.view_of(), manifests.view_of())
+    let scored = std.tasks.par_map_dynamic(files.scored.view_of(), 8, { s => uses(s.text, s.text, s.path, found[s.id].defs.view_of(), found[s.id].asides.view_of(), names, index) })
+    let others = std.tasks.par_map_dynamic(files.others.view_of(), 8, { o => { let own = style(o, places); uses(o.text, o.text, o.path, own.view_of(), [], names, index) } })
+    let all: Vec<Uses> = []
+    for u in move scored { all.push(move u) }
+    for u in move others { all.push(move u) }
+    let declared: Map<u64, Vec<Def>> = Map.new()
+    for f in move found { let Found { defs, classes: _, keepers: _, listers: _, asides: _ } = move f; declared.insert(declared.len(), move defs) }
+    for o in files.others { declared.insert(declared.len(), style(o, places)) }
+    let k: u64 = 0
+    for u in move all {
+        let defs: Vec<Def> = declared.remove(k) ?? []
+        out.parts.push(Part { path: paths[k].clone(), ruby: k < files.scored.len() && files.scored[k].lang.tongue == bflog.lex.RUBY, defs: move defs, uses: move u })
+        k += 1
+    }
+    out.names = move names
+    out
+}
+
+/// What could use `d` unseen, or an empty string. `whole` says that other code takes all that its file exports.
+fn unseen(all: Read, starts: [str], ends: [str], folders: [str], d: Def, whole: bool) -> str {
+    if d.kind == Kind.File {
+        let folder = bflog.paths.picked(d.word, folders)
+        return if folder.len() > 0 { "its path may be built from $folder" } else { d.why.clone() }
+    }
+    let part = built(d.word, starts, ends)
+    // Ruby's `"foo_handler".camelize`
+    if part.len() == 0 && d.kind == Kind.Class { part = built(snake(d.word), [], ends) }
+    if part.len() > 0 { return "its name may be built from $part" }
+    if d.kind == Kind.Constant { for p in d.parents { let (_, own) = split(p.name); if p.from.len() == 0 && all.listers.lookup(own) is .Some(_) { return "$own lists its constants" } } }
+    if outside(all, d.parents.view_of(), d.kind, d.word) is .Some(p) { return "${if d.kind == Kind.Class { "it" } else { "its class" }} builds on $p" }
+    if whole && d.why.len() == 0 { return "its file is used as a whole" }
+    d.why.clone()
+}
+
+pub fn find(files: bflog.Files) -> Vec<Finding> needs { std.tasks.Tasks } {
+    let Survey { found, known: _ } = survey(files)
+    move found
+}
+
+pub fn survey(files: bflog.Files) -> Survey needs { std.tasks.Tasks } {
+    let all = read(files)
+    let count = all.names.len()
+    let live = Reach { named: Vec.filled<bool>(count, false), alive: [], ran: [] }
+    let tested: Vec<bool> = Vec.filled<bool>(count, false)
+    let g = Graph { units: [], needs: [], from: [0], ways: [] }
+    let starts: Vec<str> = []
+    let ends: Vec<str> = []
+    let folders: Vec<str> = []
+    let wholes: Vec<bool> = Vec.filled<bool>(count, false)
+    for k in 0..all.parts.len() {
+        let p: view Part = all.parts[k]
+        let testing = is_test(p.path)
+        for n in p.uses.free { if testing { tested[n] = true } else { live.named[n] = true } }
+        // Names are only put together in code.
+        if k < files.scored.len() {
+            for w in p.uses.starts { starts.push(w.clone()) }
+            for w in p.uses.ends { ends.push(w.clone()) }
+        }
+        if !testing {
+            for w in p.uses.folders { folders.push(w.clone()) }
+            for n in p.uses.wholes { wholes[n] = true }
+        }
+        // Tests and vendored code are not reported, so all they use is used. Nor are Ruby's migrations, which a tool runs by the names of their files.
+        if testing || bflog.paths.in_folder(p.path, VENDOR_FOLDERS) || (p.ruby && bflog.paths.in_folder(p.path, ["db"])) {
+            for (_, n) in p.uses.owned { if testing { tested[n] = true } else { live.named[n] = true } }
+            continue
+        }
+        let base = g.units.len()
+        let at: u64 = 0
+        let i: u64 = 0
+        for d in p.defs {
+            let ways: Vec<u64> = [all.names.lookup(bflog.lex.hash(d.word)) ?? 0]
+            for w in d.also { ways.push(all.names.lookup(bflog.lex.hash(w)) ?? 0) }
+            g.ways.push(move ways)
+            g.units.push(Unit { file: k, def: i, up: if d.up == bflog.params.NONE { bflog.params.NONE } else { base + d.up }, kind: d.kind, runs: d.runs })
+            while at < p.uses.owned.len() && p.uses.owned[at].0 == i { g.needs.push(p.uses.owned[at].1); at += 1 }
+            g.from.push(g.needs.len())
+            i += 1
+        }
+    }
+    live.alive = Vec.filled<bool>(g.units.len(), false)
+    live.ran = Vec.filled<bool>(g.units.len(), false)
+    let rooted = live.named.clone()
+    // What may be called without its name keeps what it uses.
+    let why: Vec<str> = Vec.filled<str>(g.units.len(), "")
+    let judged: Vec<bool> = Vec.filled<bool>(g.units.len(), false)
+    let changed = true
+    while changed {
+        changed = false
+        spread(mut live, g)
+        for u in 0..g.units.len() {
+            if live.alive[u] || judged[u] || !within_reach(live, g, u) { continue }
+            judged[u] = true
+            let up = g.units[u].up
+            let whole = up != bflog.params.NONE && g.units[up].kind == Kind.File && (wholes[g.ways[up][0]] || (why[up].len() > 0 && bflog.paths.picked(all.parts[g.units[u].file].path, folders.view_of()).len() > 0))
+            why[u] = unseen(all, starts.view_of(), ends.view_of(), folders.view_of(), all.parts[g.units[u].file].defs[g.units[u].def], whole)
+            if why[u].len() > 0 { wake(mut live, g, u); changed = true }
+        }
+    }
+    let tests = Reach { named: live.named.clone(), alive: live.alive.clone(), ran: live.ran.clone() }
+    for n in 0..tested.len() { if tested[n] { tests.named[n] = true } }
+    spread(mut tests, g)
+    // Who uses each name, where that is unused itself. A class or file stands for all that is in it.
+    let users: Vec<Vec<u64>> = []
+    let takers: Vec<Vec<u64>> = []
+    for _ in 0..count { users.push([]); takers.push([]) }
+    for u in 0..g.units.len() {
+        if live.alive[u] || live.ran[u] { for k in g.from[u]..g.from[u + 1] { takers[g.needs[k]].push(u) }; continue }
+        let top = u
+        while g.units[top].up != bflog.params.NONE && !live.alive[g.units[top].up] { top = g.units[top].up }
+        for k in g.from[u]..g.from[u + 1] {
+            let n = g.needs[k]
+            if users[n].len() == 0 || users[n][users[n].len() - 1] != top { users[n].push(top) }
+        }
+    }
+    let out = Survey { found: [], known: [] }
+    for u in 0..g.units.len() {
+        let x = g.units[u]
+        out.known.push(Known { path: all.parts[x.file].path.clone(), name: all.parts[x.file].defs[x.def].name.clone(), unused: !live.alive[u], within: within(all, g, u) })
+        let doubtful = why[u].len() > 0
+        // A doubtful one is live, and so names itself where it does.
+        let named = any(rooted.view_of(), g.ways[u].view_of())
+        if doubtful && !named { for n in g.ways[u] { for v in takers[n] { if !inside(g, v, u) { named = true; break } } } }
+        if (live.alive[u] && (!doubtful || named)) || (x.up != bflog.params.NONE && !live.alive[x.up]) { continue }
+        let d: view Def = all.parts[x.file].defs[x.def]
+        if !doubtful {
+            let by: Vec<str> = []
+            let itself = false
+            let twin = false
+            for v in users[g.ways[u][0]] {
+                let name = shown(all.parts[g.units[v].file].defs[g.units[v].def])
+                if v == u { itself = true } else if name == shown(d) { twin = true } else if !bflog.lex.one_of(by.view_of(), name) { by.push(move name) }
+            }
+            if twin { by.push("another ${shown(d)}") }
+            let note = if by.len() > 0 { only(by.view_of()) } else if itself && x.kind != Kind.File { "its name is only in itself" } else if x.runs { "making its value runs code" } else { "" }
+            why[u] = if note.len() > 0 && any(tested.view_of(), g.ways[u].view_of()) { "outside tests, $note" } else { move note }
+        }
+        let verdict: Verdict = if doubtful { .Doubtful } else if tests.alive[u] { .TestsOnly } else { .Unused }
+        out.found.push(Finding { path: all.parts[x.file].path.clone(), name: d.name.clone(), line: d.line, verdict, why: why[u].clone(), within: within(all, g, u) })
+    }
+    out
+}

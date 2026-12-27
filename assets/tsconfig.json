@@ -1,0 +1,4 @@
+{
+  "compilerOptions": { "target": "ES2023", "module": "ESNext", "moduleResolution": "bundler", "strict": true, "noEmit": true, "allowImportingTsExtensions": true, "lib": ["ES2023", "DOM"], "types": [], "skipLibCheck": true },
+  "include": ["kit.ts", "report.ts", "history-view.ts", "workspace-view.ts", "map-view.ts", "story-view.ts", "changes-view.ts", "conventions-view.ts", "upkeep-view.ts", "understanding-view.ts", "dependencies-view.ts", "files-view.ts", "overview-view.ts", "source-view.ts", "findings-view.ts", "coverage-view.ts", "checks-view.ts", "architecture-view.ts"]
+}

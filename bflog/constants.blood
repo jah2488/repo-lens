@@ -1,0 +1,206 @@
+/// Constants and types that a file declares at its top level, in a class or in a namespace.
+namespace bflog.constants
+
+const NONE: u64 = bflog.params.NONE
+
+/// Tokens `from..=to` declare the name at token `at`. `keyword` is the token of `type` or `interface`, or `NONE` for a constant.
+/// `runs` is set when making the value may call code that does something.
+@derive(Copy)
+pub struct Named { pub at: u64, pub from: u64, pub to: u64, pub keyword: u64, pub runs: bool, pub within: bflog.params.Extent }
+
+/// Calls that only make a value.
+const PURE: [str; 42] = [
+    "Set", "Map", "WeakMap", "WeakSet", "RegExp", "Symbol", "Date", "URL", "String", "Number", "Array", "Object",
+    "memo", "forwardRef", "createContext", "lazy", "styled", "require", "freeze", "keys", "values", "entries", "join", "concat",
+    "to_set", "merge", "escape", "union", "compile", "with_indifferent_access",
+    "frozenset", "set", "dict", "tuple", "list", "namedtuple", "TypeVar", "getLogger",
+    "make", "MustCompile", "Errorf", "NewReplacer",
+]
+/// Classes whose `new` only makes a value, in Ruby.
+const PLAIN: [str; 9] = ["Set", "Struct", "Regexp", "Hash", "Array", "Class", "Module", "Range", "Mutex"]
+
+/// Rust attributes that hand what they mark to a linker or another language.
+const HANDED: [str; 9] = ["global_allocator", "no_mangle", "used", "link_section", "export_name", "wasm_bindgen", "pyclass", "napi", "panic_handler"]
+
+/// Words that may come before `let` or `protocol` in Swift.
+const MODIFIERS: [str; 12] = ["public", "private", "fileprivate", "internal", "open", "package", "static", "final", "lazy", "nonisolated", "indirect", "unowned"]
+
+fn word(src: str, t: [bflog.lex.Token], i: u64) -> str { if i < t.len { src[t[i].start..t[i].end].clone() } else { "" } }
+fn code(t: [bflog.lex.Token], i: u64) -> u64 { if i < t.len { t[i].code } else { 0 } }
+fn is_name(t: [bflog.lex.Token], i: u64) -> bool { i < t.len && t[i].kind == bflog.lex.Kind.Name && t[i].code == 0 }
+
+/// The token after the brackets at `i`: `[a]` after `#` in Rust, `(crate)` after `pub`.
+fn past(t: [bflog.lex.Token], mate: [u64], i: u64, bracket: u64) -> u64 {
+    let j = i
+    while code(t, j) == bracket && mate[j] != NONE { j = mate[j] + 1 }
+    j
+}
+
+/// Whether `a = 1, b = 2` follows the name at `at`.
+fn several(t: [bflog.lex.Token], mate: [u64], at: u64, to: u64) -> bool {
+    let j = at + 1
+    while j < to {
+        if t[j].code == 44 && is_name(t, j + 1) && (j + 1 == to || one_of_codes(code(t, j + 2))) { return true }
+        j = if mate[j] != NONE && mate[j] > j { mate[j] + 1 } else { j + 1 }
+    }
+    false
+}
+fn one_of_codes(c: u64) -> bool { c == 61 || c == 58 || c == 44 || c == 59 }
+
+/// Whether a call of `name` on `owner` only makes a value.
+fn pure(name: str, owner: str) -> bool { bflog.lex.one_of(PURE, name) || (name == "new" && bflog.lex.one_of(PLAIN, owner)) || (name == "define" && owner == "Data") || (name == "New" && owner == "errors") }
+
+/// Whether tokens `from..=to` call code outside the functions in them. `bodies` leads from the first token of each function to its last.
+fn runs(src: str, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang, bodies: Map<u64, u64>, from: u64, to: u64) -> bool {
+    let ruby = l.tongue == bflog.lex.RUBY
+    let j = from
+    while j <= to {
+        if bodies.lookup(j) is .Some(end) { if end >= j { j = end + 1; continue } }
+        // Ruby calls without parentheses: `A.b`, but not `5.minutes` or `[1].freeze`.
+        if ruby && (t[j].code == 46 || t[j].code == bflog.lex.SAFE_DOT) && j + 1 <= to && t[j - 1].kind != bflog.lex.Kind.Number {
+            let name = word(src, t, j + 1)
+            if !pure(name, word(src, t, j - 1)) { return true }
+        }
+        if t[j].code == 40 && j > from && !(ruby && j > 1 && t[j - 2].code == 46) {
+            let k = bflog.scan.callee(t, mate, j)
+            let called = t[k].kind == bflog.lex.Kind.Name || t[k].code == 41 || t[k].code == 93
+            let owner = if k > 1 && t[k - 1].code == 46 { word(src, t, k - 2) } else { "" }
+            if called && !pure(word(src, t, k), owner) { return true }
+        }
+        j += 1
+    }
+    false
+}
+
+fn constant(s: bflog.params.Extent, at: u64) -> Named { Named { at, from: s.start, to: s.end, keyword: NONE, runs: false, within: s } }
+fn typed(s: bflog.params.Extent, keyword: u64) -> Named { Named { at: keyword + 1, from: s.start, to: s.end, keyword, runs: false, within: s } }
+
+/// The names that the statement `s` declares.
+fn declared(src: str, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang, s: bflog.params.Extent) -> Vec<Named> {
+    let in_class = s.class_to != NONE
+    let out: Vec<Named> = []
+    let i = s.start
+    if l.web() {
+        while word(src, t, i) == "export" { i += 1 }
+        let w = word(src, t, i)
+        let after = code(t, i + 2)
+        if w == "const" && word(src, t, i + 1) == "enum" { if is_name(t, i + 2) { out.push(typed(s, i + 1)) } }
+        else if w == "const" || w == "let" || w == "var" {
+            if is_name(t, i + 1) && (i + 1 == s.end || after == 61 || after == 58 || after == 59) && !several(t, mate, i + 1, s.end) { out.push(constant(s, i + 1)) }
+        }
+        else if w == "interface" || w == "enum" || (w == "type" && (after == 61 || after == 60)) { if is_name(t, i + 1) { out.push(typed(s, i)) } }
+    } else if l.tongue == bflog.lex.RUBY {
+        let first = src.byte(t[i].start)
+        if first >= 'A' && first <= 'Z' && code(t, i + 1) == 61 { out.push(constant(s, i)) }
+    } else if l.tongue == bflog.lex.PYTHON {
+        let w = word(src, t, i)
+        if !in_class && is_name(t, i) && (code(t, i + 1) == 61 || code(t, i + 1) == 58) && !(w.starts_with("__") && w.ends_with("__")) { out.push(constant(s, i)) }
+    } else if l.tongue == bflog.lex.RUST {
+        while code(t, i) == 35 && code(t, i + 1) == 91 && mate[i + 1] != NONE {
+            for j in i + 2..mate[i + 1] { if bflog.lex.one_of(HANDED, word(src, t, j)) { return out } }
+            i = mate[i + 1] + 1
+        }
+        if word(src, t, i) == "pub" { i = past(t, mate, i + 1, 40) }
+        let w = word(src, t, i)
+        if (w == "const" || w == "static") {
+            if word(src, t, i + 1) == "mut" { i += 1 }
+            if is_name(t, i + 1) && code(t, i + 2) == 58 { out.push(constant(s, i + 1)) }
+        } else if !in_class && bflog.lex.one_of(["struct", "enum", "trait", "type", "union"], w) && is_name(t, i + 1) { out.push(typed(s, i)) }
+    } else if l.tongue == bflog.lex.GO {
+        let w = word(src, t, i)
+        let type_ = w == "type"
+        if in_class || !(type_ || w == "const" || w == "var") { return out }
+        if code(t, i + 1) != 40 || mate[i + 1] == NONE {
+            if is_name(t, i + 1) && code(t, i + 2) != 44 { out.push(if type_ { typed(s, i) } else { constant(s, i + 1) }) }
+            return out
+        }
+        // `const (` and a name on each line.
+        let shut = mate[i + 1]
+        for j in i + 2..shut { if word(src, t, j) == "iota" { return out } }
+        let from = i + 2
+        while from < shut {
+            let j = from
+            while true {
+                j = if mate[j] != NONE && mate[j] > j { mate[j] + 1 } else { j + 1 }
+                if j >= shut || t[j].first { break }
+            }
+            if is_name(t, from) && code(t, from + 1) != 44 { out.push(Named { at: from, from, to: std.num.min(j, shut) - 1, keyword: if type_ { i } else { NONE }, runs: false, within: s }) }
+            from = j
+        }
+    } else if l.tongue == bflog.lex.SWIFT {
+        let shared = !in_class
+        while i < s.end {
+            if src.byte(t[i].start) == '@' { i = past(t, mate, i + 1, 40); continue }
+            let w = word(src, t, i)
+            if !bflog.lex.one_of(MODIFIERS, w) { break }
+            if w == "static" { shared = true }
+            i = past(t, mate, i + 1, 40)
+        }
+        // A mark at the end belongs to the next statement.
+        if i > s.end { return out }
+        let w = word(src, t, i)
+        if w == "let" || w == "var" { if shared && is_name(t, i + 1) && (code(t, i + 2) == 61 || code(t, i + 2) == 58) && !several(t, mate, i + 1, s.end) { out.push(constant(s, i + 1)) } }
+        else if (w == "protocol" || w == "typealias") && is_name(t, i + 1) { out.push(typed(s, i)) }
+    }
+    out
+}
+
+/// The types at each token that add to those of a library: all in `declare global` and `declare module`, and the interfaces of a script, which imports and exports nothing.
+fn merges(src: str, t: [bflog.lex.Token], mate: [u64]) -> (Vec<(u64, u64)>, bool) {
+    let inside: Vec<(u64, u64)> = []
+    let script = true
+    for i in 0..t.len {
+        let w = word(src, t, i)
+        if w == "import" || w == "export" || w == "require" || w == "exports" { script = false }
+        if w != "declare" || !bflog.lex.one_of(["global", "module", "namespace"], word(src, t, i + 1)) { continue }
+        let j = i + 2
+        while j < t.len && t[j].code != 123 && !t[j].first { j += 1 }
+        if code(t, j) == 123 && mate[j] != NONE { inside.push((j, mate[j])) }
+    }
+    (move inside, script)
+}
+
+/// The names that a file exports: `export const a`, `export { a }`.
+pub fn exported(src: str, t: [bflog.lex.Token], mate: [u64]) -> Map<u64, bool> {
+    let out: Map<u64, bool> = Map.new()
+    for i in 0..t.len {
+        if word(src, t, i) != "export" { continue }
+        let j = i + 1
+        while bflog.lex.one_of(["default", "async", "const", "let", "var", "function", "class", "abstract"], word(src, t, j)) || code(t, j) == 42 { j += 1 }
+        let to = if code(t, j) == 123 && mate[j] != NONE { mate[j] } else { std.num.min(j + 1, t.len) }
+        for k in j..to { out.insert(bflog.lex.hash(word(src, t, k)), true) }
+    }
+    out
+}
+
+/// Every constant and type in a file. `funcs` are its functions.
+pub fn find(src: str, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang, statements: [bflog.params.Extent], funcs: [bflog.params.Extent]) -> Vec<Named> {
+    let bodies: Map<u64, u64> = Map.new()
+    for f in funcs { bodies.insert(f.start, f.end) }
+    let out: Vec<Named> = []
+    let nothing: Vec<(u64, u64)> = []
+    let (inside, script) = if l.web() { merges(src, t, mate) } else { (move nothing, false) }
+    for s in statements { for n in declared(src, t, mate, l, s) {
+        if word(src, t, n.at) == "_" || (script && n.keyword != NONE && word(src, t, n.keyword) == "interface") { continue }
+        let merged = for (a, b) in inside { if n.keyword != NONE && a < n.at && n.at < b { break true } } else { false }
+        if merged { continue }
+        out.push(Named { runs: n.keyword == NONE && l.tongue != bflog.lex.RUST && runs(src, t, mate, l, bodies, n.at + 1, n.to), ..n })
+    } }
+    out
+}
+
+/// Where a name is only passed on or hidden, which is no use: `export { a }`, `private_constant :A`. As places in the text.
+pub fn asides(src: str, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..t.len {
+        if l.tongue == bflog.lex.RUBY && t[i].first && word(src, t, i) == "private_constant" {
+            let j = i + 1
+            while j < t.len && !(t[j].first && t[j - 1].code != 44) { out.push(t[j].start); out.push(t[j].start + 1); j += 1 }
+        }
+        if !l.web() || word(src, t, i) != "export" { continue }
+        let open = if word(src, t, i + 1) == "type" { i + 2 } else { i + 1 }
+        if code(t, open) != 123 || mate[open] == NONE { continue }
+        for j in open + 1..mate[open] { if word(src, t, j + 1) != "as" && word(src, t, j - 1) != "as" { out.push(t[j].start) } }
+    }
+    out
+}

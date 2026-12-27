@@ -1,0 +1,375 @@
+namespace bflog.tests.calls
+
+/// Every wrong call as `call: why`, in the order of the files.
+fn wrong(move files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    let read: Vec<(str, Option<str>)> = []
+    for (path, text) in move files { read.push((move path, .Some(move text))) }
+    let out: Vec<str> = []
+    for w in bflog.calls.find(bflog.sort_files(move read)).wrong { out.push("${w.call}: ${w.why}") }
+    std.text.join(out, ", ")
+}
+
+/// The same for calls in a method of a class that also has `b(x)`, `c(x, y = 1)`, `d(x:, y: 1)`, `e(*x)` and `f`.
+fn within(body: str) -> str needs { std.tasks.Tasks } {
+    wrong([("a.rb", "class A\n  def b(x); end\n  def c(x, y = 1); end\n  def d(x:, y: 1); end\n  def e(*x); end\n  def f; end\n  def g(h)\n$body\n  end\nend\n")])
+}
+
+test "a call with too few or too many arguments is wrong" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("b") == "b: passes 0, takes 1"
+        assert within("b()") == "b: passes 0, takes 1"
+        assert within("b(1, 2)") == "b: passes 2, takes 1"
+        assert within("b 1, 2") == "b: passes 2, takes 1"
+        assert within("self.b") == "b: passes 0, takes 1"
+        assert within("c") == "c: passes 0, takes 1 to 2"
+        assert within("f(1)") == "f: passes 1, takes 0"
+        assert within("b.to_s if h") == "b: passes 0, takes 1"
+        assert within("\"#{b}\"") == "b: passes 0, takes 1"
+        assert within("b(1); c(1); c 1, 2; e; e(1, 2, 3); f; f { 1 }; b(1) { |x, y| x }") == ""
+    }
+}
+
+test "keywords have to be known, and the required ones there" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("d") == "d: leaves out x:"
+        assert within("d(y: 1)") == "d: leaves out x:"
+        assert within("d(x: 1, z: 2)") == "d: does not take z:"
+        assert within("d(:x => 1, :z => 2)") == "d: does not take z:"
+        assert within("d(1, x: 1)") == "d: passes 1, takes 0"
+        assert within("d x: 1\nd(x: 1, y: 2)\nd(x:)") == ""
+        // Without keywords of its own, a method gets them as one hash.
+        assert within("b(x: 1, y: 2)") == ""
+        assert within("b(1, y: 2)") == "b: passes 2, takes 1"
+        assert wrong([("a.rb", "class A\n  def b(x: 1, **y); end\n  def c; b(z: 1); end\nend\n")]) == ""
+    }
+}
+
+test "arguments that cannot be counted are left alone" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("b(*h)\nd(**h)\nd('x' => 1)\nb(1, *h)\nb (1), 2\nb [1], 2\nb -1, 2") == ""
+        assert within("b \\\n  1\nd \\\n  x: 1\nd y: 1, \\\n  x: 1\nb(1, \\\n  2)") == ""
+        assert within("b(e h, 2)\nb(if h then 1 end)\nb(-> x, y { x })") == ""
+        assert wrong([("a.rb", "class A\n  def b(x); end\n  def c(...) = b(...)\nend\n")]) == ""
+    }
+}
+
+test "commas inside an argument do not count" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("b([1, 2])\nb({ a: 1, c: 2 })\nb(h.map { |x, y| x })\nb(\"#{h.i(1, 2)}\")\nb(%w[a, b])\nb(->(x, y) { x })\nb h.i(1, 2)") == ""
+        assert within("b(1,\n  # a, b\n)") == ""
+        assert within("b \"#{h} #{h} c\"\nb(\"#{h} #{h}\")\nc \"#{h} #{h}\", [h, h]\n\"#{b 1}\"") == ""
+        assert within("b \"#{h} #{h}\", 2") == "b: passes 2, takes 1"
+        assert within("b(h, &:i)\nb(h, &h)") == ""
+        assert within("b h do |x, y|\n  x\nend") == ""
+        assert within("b h ||\n  1\nb h\n  .i(1, 2)") == ""
+        assert within("b(<<~X)\n  a, b\nX") == ""
+    }
+}
+
+test "a local variable is no call" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("b = 1\nb") == ""
+        assert within("b ||= 1\nb") == ""
+        assert within("b, i = 1, 2\ni + b") == ""
+        assert within("h.each { |b| b }\nh.each { |(i, b)| b }\nh.each do |i, b| b end") == ""
+        assert within("begin; rescue => b; b; end") == ""
+        assert within("case h\nin { b: } then b\nend") == ""
+        assert within("for b in h do b end") == ""
+        assert wrong([("a.rb", "class A\n  def b(x); end\n  def c(b); b; end\n  def d(e, b: 1) = b\nend\n")]) == ""
+        assert within("{ b: 1 }\nh.b\nh&.b\n:b\ndefined? b\n@b\nself.b = 1") == ""
+    }
+}
+
+test "a class is found from where its name is used" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = "module A\n  class B\n    def initialize(x); end\n    def self.c(x); end\n    class << self\n      def d; end\n    end\n  end\nend\n"
+        assert wrong([("a.rb", a.clone()), ("b.rb", "A::B.new\n")]) == "A::B.new: passes 0, takes 1"
+        assert wrong([("a.rb", a.clone()), ("b.rb", "module A\n  def self.e = B.c\nend\n")]) == "B.c: passes 0, takes 1"
+        assert wrong([("a.rb", a.clone()), ("b.rb", "::A::B.d(1)\nA::B.d\nB.new\nC::B.new\nx.B.new\n")]) == "::A::B.d: passes 1, takes 0"
+        // The nearest one counts, even if it is no class of its own.
+        assert wrong([("a.rb", a.clone()), ("b.rb", "class B\n  def initialize; end\nend\nmodule A\n  B.new(1)\nend\nB.new\n")]) == ""
+        assert wrong([("a.rb", "class B\n  def initialize(x); end\nend\nmodule A\n  B = Struct.new(:c)\n  B.new\nend\n")]) == ""
+        // `class A::C` does not look in A.
+        assert wrong([("a.rb", a.clone()), ("b.rb", "class B\n  def initialize; end\nend\nclass A::C\n  def d = B.new\nend\n")]) == ""
+        // Perhaps the parent has a B.
+        assert wrong([("a.rb", a.clone()), ("b.rb", "class B\n  def initialize(x, y); end\nend\nclass C < A\n  def d = B.new(1)\nend\n")]) == ""
+    }
+}
+
+test "a class and its instances have methods of their own" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert wrong([("a.rb", "class A\n  def b; end\n  def self.b(x); end\n  def c = b\n  def self.d = b\n  b\nend\n")]) == "b: passes 0, takes 1, b: passes 0, takes 1"
+        assert wrong([("a.rb", "class A\n  def self.new(x); end\n  def initialize; end\nend\nA.new(1)\n")]) == ""
+        assert wrong([("a.rb", "class P\n  def self.new(*x); end\nend\nclass A < P\n  def initialize(x); end\nend\nA.new\n")]) == ""
+    }
+}
+
+test "a job gets the arguments it is queued with" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = "class A < ApplicationJob\n  def perform(x); end\nend\n"
+        // Another library may pass other arguments on.
+        assert wrong([("a.rb", "class A\n  include Lib::Worker\n  def perform(x, y); end\nend\nA.perform_async(1)\n")]) == ""
+        assert wrong([("a.rb", "${a}A.perform_async\nA.perform_async(1)\nA.perform_in(5, 1)\nA.perform_later(1)\nA.set(wait: 1).perform_later(1)\n")]) == "A.perform_async: passes 0, takes 1"
+        // A test may queue a job that never runs.
+        assert wrong([("a.rb", a.clone()), ("test/a_test.rb", "A.perform_later\nA.new.perform\n")]) == ""
+        assert wrong([("a.rb", "${a}A.perform_in(5)\nA.set(queue: 1).perform_async(1, 2)\n")]) == "A.perform_in: passes 0, takes 1, A.perform_async: passes 2, takes 1"
+    }
+}
+
+test "a method that something may replace is not checked" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert wrong([("a.rb", "class A\n  def b(x); end\n  def c = b\nend\nclass B < A\n  def b; end\nend\n")]) == ""
+        assert wrong([("a.rb", "module A\n  def b(x); end\n  def c = b\nend\nclass B\n  include A\nend\nclass C < B\n  def b; end\nend\n")]) == ""
+        assert wrong([("a.rb", "class A\n  prepend P\n  def b(x); end\n  def c = b\nend\nmodule P\n  def b = super(1)\nend\n")]) == ""
+        assert wrong([("a.rb", "class A\n  def b(x); end\n  def c = b\n  alias_method :b, :d\nend\n")]) == ""
+        assert wrong([("a.rb", "class A\n  def b(x); end\n  def c = b\n  alias b d\nend\n")]) == ""
+        assert wrong([("a.rb", "class A\n  def b(x); end\n  def b; end\n  def c = b\nend\n")]) == ""
+    }
+}
+
+test "in some blocks self is another object" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert wrong([("a.rb", "class A\n  def self.b(x); end\n  before_save { b }\n  D = Struct.new(:b) do\n    def c = b\n  end\nend\n")]) == ""
+        assert within("h.instance_eval { b }") == ""
+        assert within("Class.new { b }") == ""
+        assert within("h.each { b }") == "b: passes 0, takes 1"
+    }
+}
+
+test "a call that asks whether a method is there passes nothing" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("defined?(b)\ndefined?(self.b)\ndefined? h.i(b)\ndefined?(@a) && b") == "b: passes 0, takes 1"
+    }
+}
+
+test "a variable may be set together with other things, or by a pattern" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("b, @z = 1, 2\nb") == ""
+        assert within("b, h.q = 1, 2\nb") == ""
+        assert within("b, h[0] = 1, 2\nb") == ""
+        assert within("self.b, y = 1, 2") == ""
+        assert within("b\nx = 1") == "b: passes 0, takes 1"
+        assert within("e(b)\nx = 1") == "b: passes 0, takes 1"
+        assert within("if /(?<b>.)=/ =~ h\n  b\nend") == ""
+        assert within("case h\nin {\n  b:,\n  q:\n}\n  b\nend") == ""
+    }
+}
+
+test "arguments that depend on what the name is are left alone" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("b +1\nb ! h\nb ?a\nb ?b\nb ?#\nb <<h\nx = <<~`E`\n  b\nE") == ""
+        assert within("b <<X\n  f(1)\nX\ne <<'X', 1\n  f(1)\nX\nx = <<'X'\n  f(1)\nX\nx = <<\"X y\"\n  f(1)\nX y\nx = <<x\n  f(1)\nx") == ""
+        assert within("x <<X\nf(1)") == "f: passes 1, takes 0"
+    }
+}
+
+test "parameters may have defaults of any kind" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert wrong([("a.rb", "class A\n  def b(y:nil, z:1); end\n  def c a, o = {}, z\n  end\n  def d(z = lambda do |x, y| x end); end\n  def e\n    b; b(y: 1); c(1, 2); c(1, 2, 3); d; d(1)\n  end\nend\n")]) == ""
+        assert wrong([("a.rb", "class A\n  def b(x, y:nil); end\n  def c = b(y:1)\nend\n")]) == "b: passes 0, takes 1"
+    }
+}
+
+test "a method on one line ends there, and so does its class" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert wrong([("a.rb", "class A\n  def b(x); end\n  class C; def b = 1; end\n  def d = b(1)\nend\n")]) == ""
+        assert wrong([("a.rb", "class A\n  def b(x) = 1\n  C = Class.new { def b(q, r) = 1 }\n  def d = b(1)\nend\n")]) == ""
+        assert wrong([("a.rb", "class A\n  class << self; def b(x) = 1; end\n  def b = 1; def c = b\nend\n")]) == ""
+        assert wrong([("a.rb", "class A\n  class C\n=begin\ntext\n=end\n    def b(x); end\n  end\n  def b = 1\n  def d = b\nend\n")]) == ""
+        assert wrong([("a.rb", "class A\n  def b(x); end\n  def c(y)\n    y::class\n  end\n  def d(y) = b(1)\nend\nclass E\n  def b = 1\n  def c = b\nend\n")]) == ""
+    }
+}
+
+test "another constant of that name may be nearer" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let b = "class B\n  def initialize(x); end\n  def self.c(x); end\nend\n"
+        // Ruby or a library may have the class, or its parent, and in it a B.
+        assert wrong([("a.rb", "${b}class Logger\n  def d = B.new\nend\n")]) == ""
+        assert wrong([("a.rb", "${b}class A < Lib::Thing\n  def d = B.new\nend\n")]) == ""
+        assert wrong([("a.rb", "${b}class A\n  include Lib\n  def d = B.new\nend\n")]) == ""
+        assert wrong([("a.rb", "${b}class A < Lib::Thing\n  def d = B.c\nend\n")]) == ""
+        assert wrong([("a.rb", "${b}class A < ApplicationController\n  def d = B.new\nend\n")]) == "B.new: passes 0, takes 1"
+        assert wrong([("a.rb", "${b}module A\n  def self.d = B.new\nend\nA::B = Struct.new(:x)\n")]) == ""
+        assert wrong([("a.rb", "${b}module A\n  B, C = 1, 2\n  def self.d = B.new\nend\n")]) == ""
+        assert wrong([("a.rb", "${b}module A\n  const_set(:B, 1)\n  def self.d = B.new\nend\n")]) == ""
+        assert wrong([("a.rb", b.clone()), ("c.rb", "B = OpenStruct unless defined?(B)\nB.new\n")]) == ""
+        assert wrong([("a.rb", "${b}module JSON\n  def self.d = B.new\nend\n")]) == ""
+        // Another class with the same last name does not matter.
+        assert wrong([("a.rb", "${b}class A\n  def d = B.new\nend\nclass X::B\n  def self.new = 1\nend\n")]) == "B.new: passes 0, takes 1"
+        assert wrong([("a.rb", "${b}class A\n  def d = B.new\nend\nclass X::A < Lib::Thing\nend\n")]) == "B.new: passes 0, takes 1"
+        // Two programs in one repository: one may mean Ruby's own.
+        assert wrong([("a/logger.rb", "class Logger\n  def initialize; end\nend\n"), ("b.rb", "Logger.new(1)\n")]) == ""
+    }
+}
+
+test "a file that is not scored may define a method" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let long = std.text.repeat("1 + ", 1500)
+        assert wrong([("a.rb", "class A\n  def b(x); end\n  def c = b\nend\n"), ("d.rb", "class D < A\n  def b = ${long}1\nend\n")]) == ""
+    }
+}
+
+test "a block may have another self, unless the method that takes it is known" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("h.gen { b }\nh.gen do\n  b\nend\ngen h do b end\nx = -> { b }") == ""
+        assert within("h.each { b }") == "b: passes 0, takes 1"
+        assert within("h.each do |i| b end") == "b: passes 0, takes 1"
+        assert within("h.each { h.gen { 1 } }\nb") == "b: passes 0, takes 1"
+        assert wrong([("a.rb", "class A\n  def b(x); end\n  def c\n    yield\n  end\n  def e = c { b }\nend\n")]) == "b: passes 0, takes 1"
+        assert wrong([("a.rb", "class A\n  def b(x); end\n  def c(&d) = Dsl.new(&d)\n  def e = c { b }\nend\n")]) == ""
+        assert wrong([("a.rb", "class A\n  def b(x); end\n  def c(&d) = Object.new.instance_eval(&d)\n  def e = c { b }\nend\n")]) == ""
+        // What the method does with its block decides, if it is ours.
+        for body in ["evaluate &d", "@d = d", "Dsl.new.run(d)", "super", "d.call; h(d)"] {
+            assert wrong([("a.rb", "class A\n  def b(x); end\n  def open(&d)\n    $body\n  end\n  def e = open { b }\nend\n")]) == ""
+        }
+        for body in ["yield", "d.call(1) if d", "h.each(&d)", "h.inject(0, &d)", "return unless d\n    d.(1)"] {
+            assert wrong([("a.rb", "class A\n  def b(x); end\n  def go(&d)\n    $body\n  end\n  def e = go { b }\nend\n")]) == "b: passes 0, takes 1"
+        }
+        assert wrong([("a.rb", "class A\n  def b(x) = 1\n  def c\n    Class.new do\n      def b = 1\n      def d = b\n    end\n  end\nend\n")]) == ""
+    }
+}
+
+test "a method may be replaced from outside its class" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = "class A\n  def initialize(x); end\n  def b(x); end\n  def self.d(x); end\n  def c = b\n  def self.e = d\nend\nA.new\nA.d\n"
+        let all = "b: passes 0, takes 1, d: passes 0, takes 1, A.new: passes 0, takes 1, A.d: passes 0, takes 1"
+        assert wrong([("a.rb", a.clone())]) == all
+        assert wrong([("a.rb", "${a}module P\n  def initialize; end\n  def b; end\n  def d; end\nend\nA.prepend(P)\nA.singleton_class.prepend(P)\n")]) == ""
+        assert wrong([("a.rb", "${a}A.class_eval do\n  def initialize; end\n  def b; end\n  def self.d; end\nend\n")]) == ""
+        assert wrong([("a.rb", "${a}class F < A\n  include G\nend\nmodule G\n  def b; end\nend\n")]) == "d: passes 0, takes 1, A.new: passes 0, takes 1, A.d: passes 0, takes 1"
+        assert wrong([("a.rb", "${a}F = Class.new(A) do\n  def b; end\n  def self.d; end\nend\n")]) == "A.new: passes 0, takes 1, A.d: passes 0, takes 1"
+        assert wrong([("a.rb", "${a}F = A\nclass G < F\n  def b; end\n  def self.d; end\nend\n")]) == "A.new: passes 0, takes 1, A.d: passes 0, takes 1"
+        assert wrong([("a.rb", "${a}def o.b; end\n")]) == "d: passes 0, takes 1, A.new: passes 0, takes 1, A.d: passes 0, takes 1"
+        assert wrong([("a.rb", "${a}class F < A\n  field :b\n  field :d\n  field :new\nend\n")]) == "d: passes 0, takes 1, A.new: passes 0, takes 1, A.d: passes 0, takes 1"
+        assert wrong([("a.rb", "class A\n  extend F\n  def initialize(x); end\nend\nmodule F\n  def new = super(1)\nend\nA.new\n")]) == ""
+        assert wrong([("a.rb", "class A\n  def b(x); end\n  def c = b\n  [1].each { |n| define_method(n) { 1 } }\nend\n")]) == ""
+        assert wrong([("a.rb", "${a}class << A\n  def d; end\nend\n")]) == "b: passes 0, takes 1, A.new: passes 0, takes 1"
+        assert wrong([("a.rb", "${a}A.send(:define_method, :b) { 1 }\n")]) == "d: passes 0, takes 1, A.new: passes 0, takes 1, A.d: passes 0, takes 1"
+        assert wrong([("a.rb", "${a}class A\n  include H\nend\nmodule H\n  def self.included(base) = base.prepend(P)\nend\nmodule P\n  def b = 1\nend\n")]) == "d: passes 0, takes 1, A.new: passes 0, takes 1, A.d: passes 0, takes 1"
+        assert wrong([("a.rb", "${a}x = Class.new(y) do\n  def b = 1\nend\n")]) == "d: passes 0, takes 1, A.new: passes 0, takes 1, A.d: passes 0, takes 1"
+        // That is for those that include `H` only.
+        assert wrong([("a.rb", "${a}module H\n  def self.included(base) = base.prepend(P)\nend\nmodule P\n  def b = 1\n  def d = 1\nend\n")]) == "b: passes 0, takes 1, d: passes 0, takes 1, A.new: passes 0, takes 1, A.d: passes 0, takes 1"
+        // What a parent takes makes no difference.
+        assert wrong([("a.rb", "class P\n  def b; end\n  def self.c; end\nend\nclass A < P\n  def b(x); end\n  def self.c(x); end\n  def d = b\n  def e = A.c\nend\n")]) == "b: passes 0, takes 1, A.c: passes 0, takes 1"
+        // Ruby looks in the modules around a call before it looks in parents.
+        assert wrong([("a.rb", "module M\n  class B\n    def self.c(x); end\n  end\n  class A < Lib::Thing\n    def d = B.c\n  end\nend\n")]) == "B.c: passes 0, takes 1"
+        // Only one of two files may be in use, and other parents may have their own `new`.
+        assert wrong([("a.rb", "class A < OpenStruct\nend\nA.new(1)\n"), ("b.rb", "class A\n  def initialize; end\nend\n")]) == ""
+        assert wrong([("a.rb", "class A < Lib::A\nend\nA.new(1)\n"), ("b.rb", "class A\n  def initialize; end\nend\n")]) == ""
+        assert wrong([("a.rb", "class A < Lib::B\n  def initialize; end\nend\nA.new(1)\n")]) == "A.new: passes 1, takes 0"
+        assert wrong([("a.rb", "class A < Data.define(:x)\n  def initialize(x:) = super\nend\nA.new(1)\n")]) == ""
+        assert wrong([("a.rb", "class A < Struct.new(:x)\n  def initialize(x) = super\nend\nA.new\n")]) == "A.new: passes 0, takes 1"
+        assert wrong([("a.rb", "${a}h.extend(P)\nmodule P\n  def b; end\nend\n")]) == "d: passes 0, takes 1, A.new: passes 0, takes 1, A.d: passes 0, takes 1"
+        assert wrong([("a.rb", "${a}class F < Class.new(A)\n  def b; end\nend\n")]) == "d: passes 0, takes 1, A.new: passes 0, takes 1, A.d: passes 0, takes 1"
+        assert wrong([("a.rb", "class A\n  def b(x); end\n  def c = b\nend\nclass F < A\n  %w[b].each { |n| define_method(\"#{n}\") { 1 } }\nend\n")]) == ""
+        assert wrong([("a.rb", "class A\n  def self.d(x); end\n  singleton_class.prepend P\nend\nmodule P\n  def d = 1\nend\nA.d\n")]) == ""
+        assert wrong([("a.rb", "module M\n  def b(x); end\n  def c = b\nend\nmodule H\n  def self.included(base) = base.include(M)\nend\nclass K\n  include H\n  def b = 1\nend\n")]) == ""
+        assert wrong([("a.rb", "class A\n  before_save :b\n  private :b\n  def b(x); end\n  def c = b\nend\n")]) == "b: passes 0, takes 1"
+    }
+}
+
+test "an operator is no argument, and a heredoc ends the line it opens on" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("f !~ /a/\nx = 1 if f !~ /a/\ne <<~X, f\n  a #{h} c\nX\ne <<~X if f\n  a #{h} c\nX\nb in: 1\nb then: 1\nx = new / 2\ny = \"a/b\"") == ""
+        assert within("e <<~X, b\n  a #{h} c\nX") == "b: passes 0, takes 1"
+        // `h` may be a method that takes both.
+        assert within("b h -1, 2\nb h [1], 2") == ""
+        assert within("case h\nin P(\n  b,\n  q\n)\n  b\nend\nh => P(b, q)\nb") == ""
+    }
+}
+
+test "a method named by an operator may be on one line" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert wrong([("a.rb", "class A\n  class << self\n    def [](x) = 1\n    def -@ = 1\n    def <=>(o) = 1\n    def b(x, y); end\n  end\n  def b(x) = 1\n  def c = b(1)\nend\n")]) == ""
+    }
+}
+
+test "a test may replace a method for a while" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = "class A\n  def self.b(x); end\nend\nA.b\n"
+        assert wrong([("a.rb", a.clone()), ("test/a_test.rb", "A.b\nA.stub(:c, 1) { A.b }\n")]) == "A.b: passes 0, takes 1, A.b: passes 0, takes 1, A.b: passes 0, takes 1"
+        for how in ["A.stub(:b, 1) { A.b }", "A.stubs(b: 1)\nA.b", "allow(A).to receive(:b)\nA.b", "stub_const(\"X::A\", 1)\nA.b"] {
+            assert wrong([("a.rb", a.clone()), ("test/a_test.rb", "$how\n")]) == "A.b: passes 0, takes 1"
+            // Only for its own file, unless others load that.
+            assert wrong([("a_test.rb", "class A\n  def b(x); end\n  def c = b\n  def d = h.stubs(\"a: \").with(\"a#{h}\")\nend\n")]) == "b: passes 0, takes 1"
+            assert wrong([("a.rb", a.clone()), ("test/a_test.rb", "$how\n"), ("test/b_test.rb", "A.b\n")]) == "A.b: passes 0, takes 1, A.b: passes 0, takes 1"
+            assert wrong([("a.rb", a.clone()), ("test/helper.rb", "$how\n"), ("test/b_test.rb", "A.b\n")]) == "A.b: passes 0, takes 1"
+        }
+    }
+}
+
+test "a job may have its own way of queueing" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert wrong([("a.rb", "class A\n  extend B\n  def perform(x); end\nend\nmodule B\n  def perform_async(x, y) = 1\nend\nA.perform_async(1, 2)\n")]) == ""
+        assert wrong([("a.rb", "class A\n  def self.set(x) = B\n  def perform(x); end\nend\nA.set(1).perform_async(1, 2)\n")]) == ""
+        assert wrong([("a.rb", "class A\n  prepend B\n  def perform(x); end\nend\nmodule B\n  def perform(*x) = super(1)\nend\nA.perform_async(1, 2)\n")]) == ""
+    }
+}
+
+test "a test may pass wrong arguments on purpose" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = "class A\n  def initialize(x); end\nend\n"
+        assert wrong([("a.rb", a.clone()), ("a_test.rb", "assert_raises(ArgumentError) { A.new }\nexpect { A.new }.to raise_error(ArgumentError)\n")]) == ""
+        assert wrong([("a.rb", a.clone()), ("a_test.rb", "A.new\n")]) == "A.new: passes 0, takes 1"
+    }
+}
+
+test "a wrong call says where it is and what it calls" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let read: Vec<(str, Option<str>)> = [("a b.rb", .Some("class A\n  def initialize(x)\n  end\nend\n")), ("c.rb", .Some("A.new(1)\nA.new\n")), ("d.rb", .None), ("e.js", .None)]
+        let r = bflog.calls.find(bflog.sort_files(move read))
+        assert r.checked == 2
+        assert r.wrong[0].path == "c.rb" && r.wrong[0].line == 2 && r.wrong[0].target == "a b.rb:2"
+        let out = std.bytes.Bytes.new()
+        bflog.calls_json(mut out, r)
+        assert out.to_str()? == "{\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"bflog\",\"version\":\"bflog/1\"}},\"results\":[{\"ruleId\":\"ruby-wrong-arguments\",\"level\":\"error\",\"message\":{\"text\":\"A.new passes 0, takes 1 (a b.rb)\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"c.rb\"},\"region\":{\"startLine\":2}}}],\"relatedLocations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"a%20b.rb\"},\"region\":{\"startLine\":2}}}]}],\"properties\":{\"skipped\":[\"d.rb\"]}}]}\n"
+    }
+}
+
+test "a file that is cut off is still read" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert wrong([("a.rb", "class A\n  def self."), ("b.rb", "class B\n  def c(x); end\n  def d; c; end\nend\n")]) == "c: passes 0, takes 1"
+        assert wrong([("a.rb", "class A\n  autoload("), ("b.rb", "class B\n  def c(x); end\n  def d; c; end\nend\n")]) == "c: passes 0, takes 1"
+        assert wrong([("a.rb", "class A\n  def"), ("b.rb", "class B\n  def c(x); end\n  def d; c; end\nend\n")]) == "c: passes 0, takes 1"
+    }
+}
+
+test "what a concern adds to the class comes before its library" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let job = "class J\n  include Sidekiq::Job\n  include T\n  def perform(a); end\nend\nJ.perform_async(1, 2)\n"
+        assert wrong([("a.rb", "module T\n  extend ActiveSupport::Concern\n  class_methods do\n    def perform_async(b, *c) = super(*c)\n  end\nend\n$job")]) == ""
+        assert wrong([("a.rb", "module T\n  extend ActiveSupport::Concern\n  module ClassMethods\n    def perform_async(b, *c) = super(*c)\n  end\nend\n$job")]) == ""
+        assert wrong([("a.rb", "module T\n  extend ActiveSupport::Concern\nend\n$job")]) == "J.perform_async: passes 2, takes 1"
+    }
+}
+
+test "a concern's own method is not the one it adds to classes" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let two = "module T\n  extend ActiveSupport::Concern\n  def self.b(x, y); end\n  class_methods do\n    def b(x); end\n    def c; b; end\n  end\nend\n"
+        assert wrong([("a.rb", "${two}T.b(1)\n")]) == "b: passes 0, takes 1, T.b: passes 1, takes 2"
+        assert wrong([("a.rb", "${two}T.b(1, 2)\n")]) == "b: passes 0, takes 1"
+        // The class may have its own.
+        assert wrong([("a.rb", "${two}class A\n  include T\n  def self.b; end\nend\n")]) == ""
+    }
+}
+
+test "only a call that is expected to fail may fail" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("raise ArgumentError, 'i' if h\nb") == "b: passes 0, takes 1"
+        assert within("raise(ArgumentError.new('i')) if h\nb") == "b: passes 0, takes 1"
+        assert within("assert_raises(ArgumentError) { b }") == ""
+        assert within("begin\nb\nrescue ArgumentError\nend") == ""
+    }
+}
+
+test "a block may get another self from an object that is not ours" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let code = "class A\n  def b(x); end\n  def i; yield; end\n  def g(h)\n    CALL { b }\n  end\nend\nclass C\n  def self.i; yield; end\nend\n"
+        assert wrong([("a.rb", std.text.replace(code, "CALL", "h.i"))]) == ""
+        assert wrong([("a.rb", std.text.replace(code, "CALL", "K.i"))]) == ""
+        assert wrong([("a.rb", std.text.replace(code, "CALL", "i"))]) == "b: passes 0, takes 1"
+        assert wrong([("a.rb", std.text.replace(code, "CALL", "self.i"))]) == "b: passes 0, takes 1"
+        assert wrong([("a.rb", std.text.replace(code, "CALL", "C.i"))]) == "b: passes 0, takes 1"
+        assert wrong([("a.rb", std.text.replace(code, "CALL", "h.each"))]) == "b: passes 0, takes 1"
+    }
+}

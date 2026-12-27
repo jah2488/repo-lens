@@ -1,0 +1,420 @@
+/// How far each function is from a calculation: what it reads, changes and reaches, also through what it calls.
+/// How effects pass from a function to its caller is modeled in `.agents/specs/2026-12-25-bflog-purity.qnt`, without inner functions and guesses.
+namespace bflog.purity
+
+/// What a function does, one bit each.
+/// The state of its own object, and state that anyone may change: `ENV`, a global.
+pub const READS: u64 = 1
+pub const AROUND: u64 = 2
+pub const OWN: u64 = 4
+/// Changes an argument, a variable of the function around it, or what anyone else holds.
+pub const GIVEN: u64 = 8
+pub const HELD: u64 = 16
+pub const SHARED: u64 = 32
+/// The database, the network, a queue, files, the screen.
+pub const OUTSIDE: u64 = 64
+pub const ALL: u64 = 127
+/// What changes something: all but reading.
+pub const CHANGES: u64 = 124
+
+/// Noted, but no reason to call a function less pure.
+pub const LOGS: u64 = 1
+pub const CLOCK: u64 = 2
+
+pub const NONE: u64 = bflog.params.NONE
+
+/// Where a value comes from: `Same` is the object itself, `Mine` what it holds, `Fresh` made in the function, `Passed` an argument, and `Held` a variable of the function around it.
+@derive(Copy, Eq)
+pub enum Origin { Same, Mine, Fresh, Passed, Held, Other }
+
+/// How a call says what it calls: `Local` by its number in the file, `Same` on its own object, `Class` on a constant, `New` makes one, `Object` on one of a known class, `Method` on anything, and `Import` by a name from another file.
+@derive(Copy, Eq)
+pub enum How { Local, Same, Class, New, Object, Method, Import }
+
+/// Something a function does by itself.
+pub struct Act { pub bits: u64, pub line: u64, pub text: str }
+
+/// A call that may lead to a function of ours. `class` is the constant or class it is on, or the path it is imported from.
+/// If no function is found, it does what `hint` says, and `sure` tells whether that is known or a guess.
+/// `common` marks a name that lists have too, which so says little.
+/// `on` is what it is called on and `with` what it passes.
+pub struct Call { pub how: How, pub name: str, pub class: str = "", pub local: u64 = NONE, pub line: u64, pub on: Origin = .Other, pub with: Origin = .Fresh, pub hint: u64 = 0, pub sure: bool = false, pub common: bool = false }
+
+/// A function. `class` is the full name of the class around it, `single` is set for a method of the class itself, `top` for a function that others can import, and `outer` is the function around it.
+/// `changes` counts changes to what it made itself, and `effects` the places where it changes or reaches something else.
+/// `guess` and `worst` are what it does by the best guess and at worst, `why` is what the guess rests on, and `open` the calls that are not identified.
+pub struct Unit {
+    pub path: str = "", pub class: str, pub name: str, pub single: bool = false, pub top: bool = false, pub outer: u64 = NONE
+    pub line: u64, pub end_line: u64, pub lines: u64, pub decisions: u64
+    pub acts: Vec<Act> = [], pub calls: Vec<Call> = [], pub changes: u64 = 0, pub notes: u64 = 0
+    pub guess: u64 = 0, pub worst: u64 = 0, pub effects: u64 = 0, pub why: str = "", pub open: str = ""
+}
+
+/// A class, and those it builds on or includes.
+pub struct Kin { pub name: str, pub parents: Vec<str> }
+
+/// `Plain` is a value the object holds, `Relation` one that may be loaded, and `Scope` a query.
+@derive(Copy, Eq)
+pub enum Field { Plain, Relation, Scope }
+
+pub struct Part { pub units: Vec<Unit> = [], pub kin: Vec<Kin> = [], pub fields: Vec<(str, str, Field)> = [] }
+
+/// A class, or the functions of a file outside classes, whose `name` is empty. `guess` and `worst` are the percentage of its code in functions that change something.
+/// `levels` has its lines of code by the level of their function.
+pub struct Module { pub path: str, pub name: str, pub functions: u64, pub lines: u64, pub guess: u64, pub worst: u64, pub levels: Vec<u64> }
+
+/// `modules` go from the most changing to the purest. `mixed` are the units with both decisions and effects, the most tangled first.
+pub struct Result { pub units: Vec<Unit>, pub modules: Vec<Module>, pub mixed: Vec<u64>, pub skipped: Vec<str> }
+
+pub const LEVELS: u64 = 5
+
+/// From 0, a calculation, to 4, reaching outside.
+pub fn level(bits: u64) -> u64 {
+    if bits & OUTSIDE != 0 { return 4 }
+    if bits & (GIVEN | HELD | SHARED) != 0 { return 3 }
+    if bits & OWN != 0 { return 2 }
+    if bits & (READS | AROUND) != 0 { 1 } else { 0 }
+}
+
+pub fn title(bits: u64) -> str { (["pure", "reads", "own", "others", "outside"])[level(bits)].clone() }
+
+pub fn Unit.guess_level(u: Unit) -> u64 { level(u.guess) }
+pub fn Unit.worst_level(u: Unit) -> u64 { level(u.worst) }
+
+pub fn Unit.act(mut u: Unit, bits: u64, line: u64, move text: str) { u.acts.push(Act { bits, line, text: move text }) }
+
+/// Notes a change to a value that comes from `o`.
+pub fn Unit.write(mut u: Unit, o: Origin, line: u64, move text: str) {
+    if o == Origin.Fresh { u.changes += 1; return }
+    // A constructor sets up what it makes.
+    if (o == Origin.Same || o == Origin.Mine) && u.is_constructor() { u.changes += 1; return }
+    let bits = if o == Origin.Same || o == Origin.Mine { OWN } else if o == Origin.Passed { GIVEN } else if o == Origin.Held { HELD } else { SHARED }
+    u.act(bits, line, move text)
+}
+
+pub fn Unit.is_constructor(u: Unit) -> bool { !u.single && u.class.len() > 0 && (u.name == "initialize" || u.name == "constructor") }
+
+/// The origin that says more about a value which comes from either.
+pub fn either(a: Origin, b: Origin) -> Origin { if a == Origin.Fresh { b } else if b == Origin.Fresh || a == b { a } else { .Other } }
+
+/// What it means for the caller that a function does `bits`. `around` is set if the caller is the function around it.
+fn through(bits: u64, on: Origin, with: Origin, around: bool) -> u64 {
+    let out = bits & (AROUND | SHARED | OUTSIDE)
+    if bits & READS != 0 && on != Origin.Fresh && on != Origin.Passed { out |= READS }
+    if bits & HELD != 0 && !around { out |= HELD }
+    if bits & OWN != 0 { out |= if on == Origin.Same { OWN } else if on == Origin.Fresh { 0u64 } else if on == Origin.Passed { GIVEN } else { SHARED } }
+    if bits & GIVEN != 0 { out |= if with == Origin.Same || with == Origin.Mine { OWN } else if with == Origin.Fresh { 0u64 } else if with == Origin.Passed { GIVEN } else { SHARED } }
+    out
+}
+
+/// A call of function `from` that leads to `to`. One that only `maybe` does counts at worst.
+@derive(Copy)
+struct Edge { from: u64, to: u64, on: Origin, with: Origin, maybe: bool, call: u64 }
+
+/// Every function by the names it can be found with. `named` has methods by `A::B#c`, `A::B.c` and the same with the last name only, `bare` those of objects by their own name, and `tops` the functions by file, `3|a`, and by name.
+pub struct Known { named: Map<str, Vec<u64>>, bare: Map<str, Vec<u64>>, tops: Map<str, Vec<u64>>, classes: Map<str, bool>, parents: Map<str, Vec<str>>, heirs: Map<str, Vec<str>>, fields: Map<str, Field>, names: Map<str, Field> }
+
+/// The most functions of one name that a guess may rest on.
+const FEW: u64 = 3
+
+fn put<T>(mut m: Map<str, Vec<T>>, move key: str, move value: T) {
+    let list: Vec<T> = m.remove(key) ?? []
+    list.push(move value)
+    m.insert(move key, move list)
+}
+
+/// The last part of `A::B`.
+pub fn own(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != ':' { i -= 1 }
+    path[i..path.len()].clone()
+}
+
+fn is_ruby(path: str) -> bool { bflog.calls.is_ruby(path) }
+
+fn know(units: [Unit], files: [u64], parts: [Part]) -> Known {
+    let k = Known { named: Map.new(), bare: Map.new(), tops: Map.new(), classes: Map.new(), parents: Map.new(), heirs: Map.new(), fields: Map.new(), names: Map.new() }
+    for i in 0..units.len {
+        let u: view Unit = units[i]
+        if u.top { put(mut k.tops, "${files[i]}|${u.name}", i); put(mut k.tops, u.name.clone(), i) }
+        if u.class.len() == 0 && !is_ruby(u.path) { continue }
+        let mark = if u.single { "." } else { "#" }
+        put(mut k.named, "${u.class}$mark${u.name}", i)
+        if own(u.class) != u.class { put(mut k.named, "${own(u.class)}$mark${u.name}", i) }
+        if u.class.ends_with("::ClassMethods") { put(mut k.named, "${own(u.class[0..u.class.len() - 14])}|ClassMethods${u.name}", i) }
+        if !u.single { put(mut k.bare, if is_ruby(u.path) { u.name.clone() } else { ".${u.name}" }, i) }
+    }
+    for p in parts {
+        for c in p.kin {
+            k.classes.insert(c.name.clone(), true)
+            k.classes.insert(own(c.name), true)
+            for x in c.parents { put(mut k.parents, own(c.name), own(x)); put(mut k.heirs, own(x), own(c.name)) }
+        }
+        for (class, name, kind) in p.fields {
+            k.fields.insert("${own(class)}#$name", kind)
+            if k.names.lookup(name) is .Some(old) { if old != Field.Plain { continue } }
+            k.names.insert(name.clone(), kind)
+        }
+    }
+    k
+}
+
+/// The class `class`, and all that `next` leads to from it, nearest first.
+fn line_of(next: Map<str, Vec<str>>, class: str) -> Vec<str> {
+    let out: Vec<str> = [own(class)]
+    let seen: Map<str, bool> = Map.new()
+    seen.insert(own(class), true)
+    let i: u64 = 0
+    while i < out.len() && out.len() < 200 {
+        if next.lookup(out[i]) is .Some(list) { for x in list { if seen.lookup(x) is .None { seen.insert(x.clone(), true); out.push(x.clone()) } } }
+        i += 1
+    }
+    out
+}
+
+/// The methods that `name` means on the class `class`: its own, or those of the nearest it builds on.
+fn found(k: Known, class: str, mark: str, name: str) -> Vec<u64> {
+    if k.named.lookup("$class$mark$name") is .Some(list) { return copied(list.view_of()) }
+    for x in line_of(k.parents, class) {
+        if k.named.lookup("$x$mark$name") is .Some(list) { return copied(list.view_of()) }
+        // What a concern gives to the class that includes it.
+        if mark == "." { if k.named.lookup("$x|ClassMethods$name") is .Some(list) { return copied(list.view_of()) } }
+    }
+    []
+}
+
+fn copied(list: [u64]) -> Vec<u64> { let out: Vec<u64> = []; for x in list { out.push(x) }; out }
+
+/// The field `name` of the class or of what it builds on.
+fn field(k: Known, class: str, name: str) -> Option<Field> {
+    let stem = stem(name)
+    for x in line_of(k.parents, class) {
+        if k.fields.lookup("$x#$name") is .Some(f) { return .Some(f) }
+        if k.fields.lookup("$x#$stem") is .Some(_) { return .Some(.Plain) }
+    }
+    .None
+}
+
+/// Every class and its fields, without functions.
+pub fn classes(parts: [Part]) -> Known { know([], [], parts) }
+
+/// The class and all it builds on or includes, nearest first, by their last names.
+pub fn parents_of(k: Known, class: str) -> Vec<str> { line_of(k.parents, class) }
+
+/// Whether the class declares the field `name`, or one that it builds on, includes or is included in.
+pub fn has_field(k: Known, class: str, name: str) -> bool {
+    if k.names.lookup(name) is .None && k.names.lookup(stem(name)) is .None { return false }
+    if field(k, class, name) is .Some(_) { return true }
+    for x in line_of(k.heirs, class)[1..] { if field(k, x, name) is .Some(_) { return true } }
+    false
+}
+
+/// The field that a method comes with: `a` for `a?`, `a_was` and `a_changed?`.
+pub fn stem(name: str) -> str {
+    for end in ["_changed?", "_was", "_change", "?"] { if name.ends_with(end) { return name[0..name.len() - end.len].clone() } }
+    name.clone()
+}
+
+/// The class that the constant `name` means in the class `within`.
+fn class_named(k: Known, within: str, name: str) -> Option<str> {
+    if name.starts_with("::") { let full = name[2..name.len()].clone(); return if k.classes.lookup(full) is .Some(_) { .Some(move full) } else { .None } }
+    let at = within.clone()
+    while at.len() > 0 {
+        let full = "$at::$name"
+        if k.classes.lookup(full) is .Some(_) { return .Some(move full) }
+        let last = own(at).len()
+        at = if at.len() > last + 1 { at[0..at.len() - last - 2].clone() } else { "" }
+    }
+    if k.classes.lookup(name) is .Some(_) { .Some(name.clone()) } else { .None }
+}
+
+/// What a call leads to: functions, those it may lead to besides, what it does if there are none, and whether that is all.
+struct Target { to: Vec<u64>, maybe: Vec<u64>, bits: u64, sure: bool }
+
+fn nothing(c: Call) -> Target { Target { to: [], maybe: [], bits: c.hint, sure: c.sure } }
+
+fn target(k: Known, u: Unit, c: Call, linked: [u64]) -> Target {
+    let ruby = is_ruby(u.path)
+    if c.how == How.Import {
+        for f in linked { if k.tops.lookup("$f|${c.name}") is .Some(list) { return Target { to: copied(list.view_of()), maybe: [], bits: 0, sure: true } } }
+        // Through a file that only passes it on.
+        if linked.len > 0 { if k.tops.lookup(c.name) is .Some(list) { if list.len() == 1 { return Target { to: copied(list.view_of()), maybe: [], bits: 0, sure: true } } } }
+        return nothing(c)
+    }
+    if c.how == How.Same {
+        let mark = if u.single { "." } else { "#" }
+        if c.name == "super" {
+            for x in line_of(k.parents, u.class)[1..] { if k.named.lookup("$x$mark${u.name}") is .Some(list) { return Target { to: copied(list.view_of()), maybe: [], bits: 0, sure: true } } }
+            return nothing(c)
+        }
+        let to = found(k, u.class, mark, c.name)
+        let below: Vec<u64> = []
+        for x in line_of(k.heirs, u.class)[1..] { if k.named.lookup("$x$mark${c.name}") is .Some(list) { for i in list { below.push(i) } } }
+        if to.len() > 0 { return Target { to: move to, maybe: move below, bits: 0, sure: true } }
+        if field(k, u.class, c.name) is .Some(f) { return of_field(f) }
+        // A module calls what the classes that include it have.
+        if below.len() > 0 && c.hint == 0 { return if below.len() <= FEW { Target { to: move below, maybe: [], bits: 0, sure: false } } else { Target { to: [], maybe: move below, bits: 0, sure: false } } }
+        return nothing(c)
+    }
+    if c.how == How.Method {
+        // A value that some object holds goes by this name.
+        let plain = if c.hint != 0 || c.common { false } else if k.names.lookup(c.name) is .Some(f) { f == Field.Plain } else if k.names.lookup(stem(c.name)) is .Some(_) { true } else { false }
+        if k.bare.lookup(if ruby { c.name.clone() } else { ".${c.name}" }) is .Some(list) {
+            if c.hint == 0 && !c.common && list.len() <= FEW && k.names.lookup(c.name) is .None { return Target { to: copied(list.view_of()), maybe: [], bits: 0, sure: false } }
+            return Target { to: [], maybe: copied(list.view_of()), bits: c.hint, sure: plain }
+        }
+        if plain { return Target { to: [], maybe: [], bits: 0, sure: true } }
+        return nothing(c)
+    }
+    let .Some(class) = class_named(k, u.class, c.class) else { return nothing(c) }
+    if c.how == How.New {
+        let to = found(k, class, "#", if ruby { "initialize" } else { "constructor" })
+        return Target { to: move to, maybe: [], bits: 0, sure: true }
+    }
+    let to = found(k, class, if c.how == How.Object { "#" } else { "." }, c.name)
+    if to.len() > 0 { return Target { to: move to, maybe: [], bits: 0, sure: true } }
+    if field(k, class, c.name) is .Some(f) { return of_field(f) }
+    nothing(c)
+}
+
+fn of_field(f: Field) -> Target { Target { to: [], maybe: [], bits: if f == Field.Scope { OUTSIDE } else { READS }, sure: f != Field.Relation } }
+
+/// Spreads what functions do to those that call them, until nothing changes.
+fn spread(mut units: Vec<Unit>, edges: [Edge]) {
+    let callers: Vec<Vec<u64>> = []
+    for _ in 0..units.len() { callers.push([]) }
+    for e in 0..edges.len { callers[edges[e].to].push(e) }
+    let queue: Vec<u64> = []
+    let waiting: Vec<bool> = Vec.filled<bool>(units.len(), true)
+    for i in 0..units.len() { queue.push(units.len() - 1 - i) }
+    while queue.len() > 0 {
+        let to = queue.pop() ?? 0
+        waiting[to] = false
+        for n in callers[to] {
+            let e = edges[n]
+            let around = units[to].outer == e.from
+            let guess = if e.maybe { units[e.from].guess } else { units[e.from].guess | through(units[to].guess, e.on, e.with, around) }
+            let worst = units[e.from].worst | through(units[to].worst, e.on, e.with, around) | guess
+            let notes = if e.maybe { units[e.from].notes } else { units[e.from].notes | units[to].notes }
+            if guess == units[e.from].guess && worst == units[e.from].worst && notes == units[e.from].notes { continue }
+            if level(guess) > level(units[e.from].guess) { units[e.from].why = "calls ${units[to].name}, line ${units[e.from].calls[e.call].line}" }
+            units[e.from].guess = guess
+            units[e.from].worst = worst
+            units[e.from].notes = notes
+            if !waiting[e.from] { waiting[e.from] = true; queue.push(e.from) }
+        }
+    }
+}
+
+fn is_better(why: str, bits: u64, now: u64) -> bool { level(bits) > level(now) || (why.len() == 0 && level(bits) == level(now) && bits != 0) }
+
+/// `linked` has the files that each path imported by a file means, as `3|./a`.
+fn rate(move parts: Vec<Part>, linked: Map<str, Vec<u64>>, move skipped: Vec<str>) -> Result {
+    let units: Vec<Unit> = []
+    let files: Vec<u64> = []
+    let first: Vec<u64> = []
+    for f in 0..parts.len() {
+        let from = units.len()
+        first.push(from)
+        let own = std.mem.replace(mut parts[f].units, [])
+        for u in move own {
+            let x = move u
+            if x.outer != NONE { x.outer += from }
+            files.push(f)
+            units.push(move x)
+        }
+    }
+    let k = know(units.view_of(), files.view_of(), parts.view_of())
+    let edges: Vec<Edge> = []
+    // What each call does when it leads to no function of ours.
+    let bare: Vec<(u64, u64)> = []
+    for i in 0..units.len() {
+        let guess: u64 = 0
+        let why = ""
+        for a in units[i].acts { if is_better(why, a.bits, guess) { why = "${a.text}, line ${a.line}" }; guess |= a.bits }
+        let sure = true
+        let open: Vec<str> = []
+        for n in 0..units[i].calls.len() {
+            let c: view Call = units[i].calls[n]
+            if c.how == How.Local { edges.push(Edge { from: i, to: first[files[i]] + c.local, on: c.on, with: c.with, maybe: false, call: n }); continue }
+            let there: Vec<u64> = if c.how == How.Import { if linked.lookup("${files[i]}|${c.class}") is .Some(list) { copied(list.view_of()) } else { [] } } else { [] }
+            let g = target(k, units[i], c, there.view_of())
+            for to in g.to { edges.push(Edge { from: i, to, on: c.on, with: c.with, maybe: false, call: n }) }
+            for to in g.maybe { edges.push(Edge { from: i, to, on: c.on, with: c.with, maybe: true, call: n }) }
+            if is_better(why, g.bits, guess) { why = "${c.name}, line ${c.line}" }
+            guess |= g.bits
+            if g.bits & CHANGES != 0 { bare.push((i, n)) }
+            if !g.sure { sure = false; if !bflog.lex.one_of(open.view_of(), c.name) { open.push(c.name.clone()) } }
+        }
+        units[i].guess = guess
+        units[i].worst = if sure { guess } else { ALL }
+        units[i].why = move why
+        units[i].open = std.text.join(open, ", ")
+        for a in units[i].acts { if a.bits & CHANGES != 0 { units[i].effects += 1 } }
+    }
+    for (i, _) in bare { units[i].effects += 1 }
+    spread(mut units, edges.view_of())
+    let last: (u64, u64) = (NONE, NONE)
+    for e in edges {
+        if e.maybe || (e.from, e.call) == last || through(units[e.to].guess, e.on, e.with, units[e.to].outer == e.from) & CHANGES == 0 { continue }
+        units[e.from].effects += 1
+        last = (e.from, e.call)
+    }
+    let mixed: Vec<u64> = []
+    for i in 0..units.len() { if units[i].decisions > 0 && units[i].effects > 0 { mixed.push(i) } }
+    let weights: Vec<u64> = []
+    for u in units { weights.push(u.decisions * u.effects) }
+    mixed.sort_by(|a: u64, b: u64| -> std.Ordering { if weights[a] > weights[b] { .Less } else if weights[a] < weights[b] { .Greater } else if a < b { .Less } else { .Greater } })
+    let modules = modules_of(units.view_of())
+    Result { units: move units, modules: move modules, mixed: move mixed, skipped: move skipped }
+}
+
+fn modules_of(units: [Unit]) -> Vec<Module> {
+    let at: Map<str, u64> = Map.new()
+    let out: Vec<Module> = []
+    let changing: Vec<u64> = []
+    let bad: Vec<u64> = []
+    for u in units {
+        let key = "${u.path}|${u.class}"
+        let m = at.lookup(key) ?? out.len()
+        if m == out.len() { at.insert(move key, m); out.push(Module { path: u.path.clone(), name: u.class.clone(), functions: 0, lines: 0, guess: 0, worst: 0, levels: Vec.filled<u64>(LEVELS, 0) }); changing.push(0); bad.push(0) }
+        out[m].functions += 1
+        out[m].lines += u.lines
+        out[m].levels[level(u.guess)] += u.lines
+        if u.guess & CHANGES != 0 { changing[m] += u.lines }
+        if u.worst & CHANGES != 0 { bad[m] += u.lines }
+    }
+    for m in 0..out.len() {
+        let all = std.num.max(out[m].lines, 1)
+        out[m].guess = (changing[m] * 100 + all / 2) / all
+        out[m].worst = (bad[m] * 100 + all / 2) / all
+    }
+    out.sort_by(|a: Module, b: Module| -> std.Ordering {
+        if a.guess != b.guess { return if a.guess > b.guess { .Less } else { .Greater } }
+        if a.worst != b.worst { return if a.worst > b.worst { .Less } else { .Greater } }
+        if a.lines != b.lines { return if (a.lines > b.lines) == (a.guess > 0) { .Less } else { .Greater } }
+        if a.path < b.path { .Less } else if a.path > b.path { .Greater } else if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
+    })
+    out
+}
+
+pub fn find(files: bflog.Files) -> Result needs { std.tasks.Tasks } {
+    let ids: Vec<u64> = []
+    let targets: Vec<(str, u64)> = []
+    for s in files.scored { if bflog.is_ours(s.path) { targets.push((s.path.clone(), ids.len())); ids.push(s.id) } }
+    let manifests: Vec<str> = []
+    for o in files.others { if o.path == "package.json" || o.path.ends_with("/package.json") { manifests.push(o.text.clone()) } }
+    let index = bflog.paths.index(targets.view_of(), manifests.view_of())
+    let parts = std.tasks.par_map_dynamic(ids.view_of(), 8, { id => read(files.scored[id]) })
+    let linked: Map<str, Vec<u64>> = Map.new()
+    for f in 0..parts.len() {
+        for u in parts[f].units { for c in u.calls {
+            if c.how != How.Import { continue }
+            let key = "$f|${c.class}"
+            if linked.lookup(key) is .None { linked.insert(move key, bflog.paths.meant(index, u.path, c.class)) }
+        } }
+    }
+    rate(move parts, linked, bflog.unread(files))
+}
+
+fn read(s: bflog.Source) -> Part { if s.lang.web() { bflog.purity_web.read(s.text, s.lang, s.path) } else { bflog.purity_ruby.read(s.text, s.lang, s.path) } }

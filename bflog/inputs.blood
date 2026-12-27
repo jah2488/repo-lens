@@ -1,0 +1,1915 @@
+/// Ruby code that uses a value from a request as text, a list or an object, without a check that it is one.
+/// Each value has the types it may still be. A check takes types away, and a method that one of the rest lacks is a risk.
+namespace bflog.inputs
+
+const NONE: u64 = bflog.params.NONE
+const MISSING: u64 = 1
+const TEXT: u64 = 2
+const NUMBER: u64 = 4
+const FALSE: u64 = 64
+/// True or false.
+const FLAG: u64 = 72
+const LIST: u64 = 16
+const OBJECT: u64 = 32
+const ANY: u64 = 127
+/// What is neither missing nor false.
+const SOME: u64 = 62
+/// What may be blank: all but a number and true.
+const BLANK: u64 = 115
+
+/// `what` is the code that fails and `why` the types it fails for. `from` is where the value came in, if that is another method.
+/// `likely` is set if it fails for a value that is not there.
+pub struct Risk { pub path: str, pub line: u64, pub what: str, pub why: str, pub from: str, pub likely: bool }
+
+/// `methods` counts those that were read.
+pub struct Result { pub risks: Vec<Risk>, pub methods: u64, pub skipped: Vec<str> = [] }
+
+/// `types` are what a value from outside may be, or 0 for one that is known or from inside. `rest` is the same for what is in it, except for `keys`.
+/// `entry` is set for an entry of a list.
+struct Value { types: u64 = 0, rest: u64 = 0, keys: Vec<(str, u64)> = [], entry: bool = false, from: str = "" }
+
+/// `path`, such as `params[:a]`, has no other types than `keep` in `from..to`.
+struct Fact { path: str, keep: u64, from: u64, to: u64, within: bool = false }
+
+@derive(Copy, Eq)
+enum How { Value, Default, Entry, Unknown }
+
+/// Something is set to the value of `from..to`. It has that from token `at` on. `spare` are the types that are left if it is not set.
+/// For an entry of a list, `from` is the token that opens the block, and it is parameter `nth` of `count`. `pair` is 1 for `a` and 2 for `b` in `|(a, b)|`.
+struct Set { path: str, at: u64, from: u64, to: u64, sure: bool, spare: u64 = ANY, how: How = .Value, nth: u64 = 0, count: u64 = 1, pair: u64 = 0 }
+
+/// A value that is passed to parameter `nth` or `key` of a method. `on` is empty for self, a constant, or `?` and the name before it.
+struct Flow { class: str, on: str, name: str, nth: u64, key: str, value: Value }
+
+/// A check that holds after a method, and the methods that make it, as `|a|b|`.
+struct Rule { path: str, keep: u64, by: str }
+
+/// The same for some of the tokens.
+struct Told { fact: Fact, by: str }
+
+/// What a method makes sure of. `after` holds once it is done, `answered` if the request has no answer then, `yes` if it gives back something true and `no` if not.
+struct Checks { after: Vec<Rule>, answered: Vec<Rule>, yes: Vec<(str, u64)>, no: Vec<(str, u64)> }
+
+/// A callback without a name.
+struct Block { method: bflog.ruby.Method, notes: Notes, answers: Vec<Fact> }
+
+/// `only` are the actions it runs before, or empty for all but `except`. One that `skips` takes back those of a parent.
+/// `sure` is not set if it may not run, or for actions that are not written out. `early` ones run before all others.
+struct Callback { class: str, name: str, only: Vec<str>, except: Vec<str>, skips: bool, sure: bool, early: bool }
+
+/// A check that holds in the methods of a class: those in `only`, or if that is empty all, but not in `except` nor in those that make it.
+struct Held { path: str, keep: u64, only: Vec<str>, except: Vec<str>, by: str }
+
+/// `answers` are the facts of each method if an answer to the request ends it. `web` are the classes that get `params` from elsewhere.
+struct Part { code: bflog.ruby.Code, path: str, answers: Vec<Vec<Fact>>, blocks: Vec<Block>, callbacks: Vec<Callback>, web: Vec<str>, notes: Vec<Notes>, core: Vec<(str, u64)> }
+
+/// What the tokens of one method say, whatever its values are.
+struct Notes { facts: Vec<Fact>, sets: Vec<Set> }
+
+/// What is known of all methods so far, by `class|name`, by `::class|name`, by `?|name` if it has parameters, and the values by `file:method:parameter`, `file:method` and `class@a`. `proved` is by `file:method`, and `names` has the place of each parameter. `web` are the classes in which `params` is a request's. `lines` has what each class builds on, `checks` is by `file:method`, `checked` has the names of those methods, and `rules` is by the name of a block.
+/// `own` are the methods of a class itself, `replaced` those that another class has too that builds on this one, as `Class|name`. `swaps` is what of `params` a method sets, and `swapped` the names of those methods.
+struct World { methods: Map<str, Vec<(u64, u64)>>, values: Map<str, Value>, guards: Map<str, Vec<Held>>, web: Map<str, bool>, core: Map<str, u64>, classes: Vec<Vec<str>>, proved: Map<str, Vec<(str, u64)>>, names: Map<str, u64>, lines: Map<str, Vec<str>>, checks: Map<str, Checks>, checked: Map<str, bool>, rules: Map<str, Vec<Rule>>, own: Map<str, bool>, replaced: Map<str, bool>, swaps: Map<str, Vec<str>>, swapped: Map<str, bool> }
+
+fn nothing() -> World { World { methods: Map.new(), values: Map.new(), guards: Map.new(), web: Map.new(), core: Map.new(), classes: [], proved: Map.new(), names: Map.new(), lines: Map.new(), checks: Map.new(), checked: Map.new(), rules: Map.new(), own: Map.new(), replaced: Map.new(), swaps: Map.new(), swapped: Map.new() } }
+
+/// What one method does, given the world. `failed` is what holds after code that may fail, and `proved` what holds after the method.
+struct Out { id: str, name: str, risks: Vec<Risk>, flows: Vec<Flow>, given: Vec<(str, Value)>, blocks: Map<u64, (Value, str, str)>, seen: Map<u64, bool>, passed: Map<u64, bool>, memo: Map<u64, Value>, failed: Vec<Fact>, proved: Vec<(str, u64)> }
+
+/// One method, as it is read.
+struct Frame { file: u64, method: u64, checked: Vec<(str, u64)> }
+
+/// A value, the token after it, and how it is written if that names it.
+struct Step { value: Value, next: u64, path: str }
+
+const ON_TEXT: [str; 56] = [
+    "strip", "lstrip", "rstrip", "squish", "downcase", "upcase", "capitalize", "swapcase", "titleize", "camelize", "camelcase", "underscore", "dasherize", "parameterize", "humanize", "classify",
+    "constantize", "safe_constantize", "pluralize", "singularize", "sub", "gsub", "tr", "scan", "match", "match?", "start_with?", "starts_with?", "end_with?", "ends_with?", "delete_prefix",
+    "delete_suffix", "chomp", "chop", "chars", "lines", "each_char", "each_line", "bytesize", "encode", "force_encoding", "valid_encoding?", "unicode_normalize", "scrub", "unpack", "unpack1", "hex",
+    "ljust", "rjust", "center", "html_safe", "to_date", "to_time", "to_datetime", "casecmp", "casecmp?",
+]
+const ON_LIST: [str; 41] = [
+    "map", "flat_map", "collect", "filter_map", "each_with_index", "each_with_object", "each_slice", "sort", "sort_by", "uniq", "flatten", "compact_blank", "group_by", "index_by", "index_with", "to_set",
+    "zip", "inject", "reduce", "find", "detect", "find_index", "take", "drop", "min_by", "max_by", "all?", "none?", "one?", "cycle", "tally", "any?", "select", "reject", "filter", "compact", "shift",
+    "values_at", "delete_if", "each", "keep_if",
+]
+const ON_OBJECT: [str; 30] = [
+    "merge", "merge!", "reverse_merge", "deep_merge", "key?", "has_key?", "keys", "each_pair", "transform_values", "transform_keys", "with_indifferent_access", "symbolize_keys", "deep_symbolize_keys",
+    "stringify_keys", "deep_stringify_keys", "deep_transform_keys", "permit", "permit!", "permitted?", "require", "to_unsafe_h", "to_unsafe_hash", "except", "value?", "invert", "each_key", "each_value",
+    "store", "fetch_values", "values",
+]
+/// Methods that give back the same object, or a part of it.
+const SAME: [str; 28] = ["as_json", "merge", "merge!", "reverse_merge", "deep_merge", "with_indifferent_access", "symbolize_keys", "deep_symbolize_keys", "stringify_keys", "deep_stringify_keys", "permit!", "to_unsafe_h", "to_unsafe_hash", "to_h", "except", "slice", "compact", "compact_blank", "select", "reject", "filter", "uniq", "flatten", "dup", "deep_dup", "clone", "sort_by", "tap"]
+const ENTRY: [str; 8] = ["first", "last", "find", "detect", "sample", "shift", "pop", "min_by"]
+const INTO_TEXT: [str; 24] = ["strip", "lstrip", "rstrip", "squish", "downcase", "upcase", "capitalize", "titleize", "camelize", "camelcase", "underscore", "parameterize", "sub", "gsub", "tr", "delete_prefix", "delete_suffix", "chomp", "encode", "force_encoding", "truncate", "scrub", "html_safe", "unicode_normalize"]
+/// Methods whose block gets the entries.
+const EACH: [str; 34] = ["each", "map", "map!", "flat_map", "collect", "filter_map", "select", "filter", "reject", "find", "detect", "any?", "all?", "none?", "one?", "count", "sum", "sort_by", "min_by", "max_by", "group_by", "index_by", "index_with", "partition", "find_index", "each_pair", "each_value", "each_with_index", "each_with_object", "to_h", "find_all", "uniq", "delete_if", "to_set"]
+/// Functions that take text only.
+const WANT_TEXT: [str; 21] = [
+    "Regexp.escape", "Regexp.quote", "JWT.decode", "Digest::SHA256.hexdigest", "Digest::SHA1.hexdigest", "Digest::MD5.hexdigest", "Digest::SHA2.hexdigest", "Base64.decode64", "Base64.strict_decode64",
+    "Base64.urlsafe_decode64", "Base64.encode64", "Base64.strict_encode64", "CGI.escape", "CGI.unescape", "JSON.parse", "Date.parse", "Time.parse", "DateTime.parse", "File.join", "File.basename",
+    "File.extname",
+]
+/// Methods of every Ruby object, and those so common that one of ours by this name says little.
+const COMMON: [str; 22] = ["new", "call", "perform", "run", "get", "set", "create", "update", "save", "destroy", "delete", "where", "find_by", "send", "post", "put", "write", "read", "add", "log", "info", "error"]
+/// What a request has values in. The first three have text only.
+const REQUEST: [str; 7] = ["headers", "env", "cookies", "params", "query_parameters", "request_parameters", "parameters"]
+/// What gives a class a `params` that others fill.
+const SETTERS: [str; 3] = ["delegate", "attr_accessor", "attr_writer"]
+const CALLBACKS: [str; 4] = ["before_action", "prepend_before_action", "before_filter", "skip_before_action"]
+/// What of `request.env` is text from the client or its connection, besides `HTTP_`. Other programs put anything else there.
+const SENT: [str; 9] = ["REQUEST_METHOD", "REQUEST_URI", "PATH_INFO", "QUERY_STRING", "SCRIPT_NAME", "SERVER_NAME", "REMOTE_ADDR", "CONTENT_TYPE", "CONTENT_LENGTH"]
+/// Functions that gems add for text only.
+const FUNCTIONS: [str; 1] = ["DomainName"]
+/// Headers that a request has a method for.
+const HEADER: [str; 6] = ["authorization", "referer", "referrer", "user_agent", "origin", "content_type"]
+/// Classes of Ruby that a value from a request may have.
+const CORE: [(str, u64); 7] = [("String", 2), ("Integer", 4), ("Float", 4), ("Numeric", 4), ("Array", 16), ("Hash", 32), ("NilClass", 1)]
+
+/// Methods of lists alone.
+const LIST_ONLY: [str; 8] = ["map!", "in_groups_of", "join", "push", "pop", "shuffle", "sample", "product"]
+/// Methods of text, lists and objects.
+const SIZED: [str; 11] = ["length", "empty?", "include?", "exclude?", "delete", "first", "sum", "partition", "slice", "slice!", "size"]
+const ON_NUMBER: [str; 7] = ["round", "abs", "zero?", "positive?", "negative?", "ceil", "floor"]
+
+/// The types that have the method `name`, as Ruby 3.4 with Active Support has them.
+fn holders(w: World, name: str) -> u64 {
+    if bflog.lex.one_of(ON_TEXT, name) || name == "to_sym" || name == "intern" { return TEXT }
+    if bflog.lex.one_of(ON_LIST, name) { return LIST | OBJECT }
+    if bflog.lex.one_of(ON_OBJECT, name) { return OBJECT }
+    if bflog.lex.one_of(LIST_ONLY, name) { return LIST }
+    if bflog.lex.one_of(ON_NUMBER, name) { return NUMBER }
+    if bflog.lex.one_of(SIZED, name) { return TEXT | LIST | OBJECT | (if name == "size" { NUMBER } else { 0u64 }) }
+    if name == "to_i" || name == "to_f" || name == "to_d" { return MISSING | TEXT | NUMBER }
+    if name == "to_a" || name == "to_h" { return MISSING | LIST | OBJECT }
+    if name == "count" { return LIST | OBJECT }
+    if name == "split" || name == "last" || name == "concat" { return TEXT | LIST }
+    if name == "bytes" || name == "truncate" { return TEXT | NUMBER }
+    if name == "dig" || name == "fetch" || name == "extract!" { return LIST | OBJECT }
+    w.core.lookup(name) ?? ANY
+}
+
+fn listed(types: u64) -> str {
+    let names: Vec<str> = []
+    for (bit, name) in [(MISSING, "missing"), (TEXT, "text"), (NUMBER, "a number"), (FLAG, "true or false"), (LIST, "a list"), (OBJECT, "an object")] { if types & bit != 0 { names.push(name.clone()) } }
+    let n = names.len()
+    if n < 2 { return std.text.join(names, "") }
+    let last = names[n - 1].clone()
+    names.truncate(n - 1)
+    "${std.text.join(names, ", ")} or $last"
+}
+
+fn copy(v: Value) -> Value {
+    let keys: Vec<(str, u64)> = []
+    for (k, t) in v.keys { keys.push((k.clone(), t)) }
+    Value { types: v.types, rest: v.rest, keys: move keys, entry: v.entry, from: v.from.clone() }
+}
+
+fn with_types(v: Value, types: u64) -> Value { let out = copy(v); out.types = types; out }
+fn is_plain(v: Value) -> bool { v.types == 0 && v.rest == 0 && v.keys.len() == 0 }
+
+/// The types of what `v` has at `key`.
+fn at_key(v: Value, key: str) -> u64 {
+    for (k, t) in v.keys { if k == key { return t } }
+    v.rest
+}
+
+/// The same for `v[key]`, where `v` is written as `path`. What every address has is text.
+fn value_at(v: Value, path: str, key: str) -> u64 {
+    if path == "request.env" { return if key.starts_with(":HTTP_") { MISSING | TEXT } else if key.len() > 1 && bflog.lex.one_of(SENT, key[1..key.len()]) { TEXT } else { 0 } }
+    if path == "params" && bflog.lex.one_of([":id", ":controller", ":action", ":format"], key) { TEXT } else { at_key(v, key) }
+}
+
+/// One of two values.
+fn either(a: Value, b: Value) -> Value {
+    if is_plain(a) { return copy(b) }
+    if is_plain(b) { return copy(a) }
+    let keys: Vec<(str, u64)> = []
+    for (k, t) in a.keys { keys.push((k.clone(), t | at_key(b, k))) }
+    for (k, t) in b.keys { let known = for (x, _) in a.keys { if x == k { break true } } else { false }; if !known { keys.push((k.clone(), t | a.rest)) } }
+    Value { types: a.types | b.types, rest: a.rest | b.rest, keys: move keys, entry: a.entry && b.entry, from: if a.from.len() > 0 { a.from.clone() } else { b.from.clone() } }
+}
+
+/// Something in a value from outside.
+fn part(types: u64, entry: bool, from: str) -> Value { Value { types, rest: if types & (LIST | OBJECT) != 0 { ANY } else { 0u64 }, entry, from: from.clone() } }
+
+/// A key as it is in a path: `:a` for `:a`, `"a"` and `'a'`, a number, the name of a variable, or an empty string.
+fn key_of(c: bflog.ruby.Code, i: u64, to: u64) -> str {
+    if i + 1 != to { return "" }
+    if c.t[i].kind == bflog.lex.Kind.Number { return c.word(i) }
+    if c.is_name(i) && !bflog.lex.is_upper(c.src.byte(c.t[i].start)) { return c.word(i) }
+    if c.t[i].kind != bflog.lex.Kind.Text { return "" }
+    let name = bflog.calls.named(c.src, c.t.view_of(), i)
+    if name.len() == 0 || name.contains("#{") { "" } else { ":$name" }
+}
+
+/// `params[:a][:b]` at token `i` and the token after it. `params.dig(:a, :b)` and `params["a"]["b"]` are the same path.
+fn path_at(c: bflog.ruby.Code, i: u64, to: u64) -> (str, u64) {
+    if i >= to || !(c.is_name(i) || c.word(i).starts_with("@")) || bflog.lex.is_upper(c.src.byte(c.t[i].start)) || c.is_label(i) { return ("", i) }
+    let path = c.word(i)
+    let j = i + 1
+    if path == "request" && j + 1 < to && c.is_dot(j) && (bflog.lex.one_of(REQUEST, c.word(j + 1)) || bflog.lex.one_of(HEADER, c.word(j + 1))) { path = "request.${c.word(j + 1)}"; j += 2 }
+    while j < to {
+        let m = c.mate[j]
+        if c.code(j) == 91 && m != NONE && c.t[j].start == c.t[j - 1].end {
+            let key = key_of(c, j + 1, m)
+            if key.len() == 0 { return ("", i) }
+            path = "$path[$key]"
+            j = m + 1
+        } else if c.is_dot(j) && c.word(j + 1) == "dig" && c.code(j + 2) == 40 && c.mate[j + 2] != NONE {
+            let s = j + 3
+            for e in bflog.calls.cuts(c.t.view_of(), c.mate.view_of(), s, c.mate[j + 2]) { let key = key_of(c, s, e); if key.len() == 0 { return ("", i) }; path = "$path[$key]"; s = e + 1 }
+            j = c.mate[j + 2] + 1
+        } else { break }
+    }
+    (move path, j)
+}
+
+/// The types that `is_a?(A)` leaves.
+fn type_named(name: str) -> u64 {
+    if name == "String" || name == "Symbol" { return TEXT }
+    if name == "Array" || name == "Enumerable" { return LIST }
+    if name == "Hash" || name.ends_with("Parameters") || name.ends_with("HashWithIndifferentAccess") { return OBJECT }
+    if name == "Integer" || name == "Numeric" || name == "Float" { return NUMBER }
+    if name == "TrueClass" || name == "FalseClass" { return FLAG }
+    if name == "NilClass" { return MISSING }
+    0
+}
+
+/// What holds of all of `lists`: for each path in every one, the types that one of them leaves.
+fn in_all(lists: [Vec<(str, u64)>]) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    if lists.len == 0 { return out }
+    for (path, _) in lists[0] {
+        if (for (p, _) in out { if p == path { break true } } else { false }) { continue }
+        let types: u64 = 0
+        let everywhere = true
+        for list in lists {
+            let here = ANY
+            for (p, k) in list { if p == path { here &= k } }
+            if here == ANY { everywhere = false }
+            types |= here
+        }
+        if everywhere && types != ANY { out.push((path.clone(), types)) }
+    }
+    out
+}
+
+/// What the condition in `from..to` says of values when it is `truth`.
+fn learn(c: bflog.ruby.Code, w: Map<str, u64>, from: u64, to: u64, truth: bool) -> Vec<(str, u64)> {
+    let a = from
+    let b = to
+    while a + 1 < b && c.code(a) == 40 && c.mate[a] == b - 1 { a += 1; b -= 1 }
+    let out: Vec<(str, u64)> = []
+    if a >= b { return out }
+    for (code, name, all) in [(NONE, "or", false), (NONE, "and", true), (63u64, "", true), (bflog.lex.OR, "", false), (bflog.lex.AND, "", true)] {
+        let found = c.top(a, b, [code], name)
+        if found.len() == 0 { continue }
+        if code == 63 { return out }
+        let lists: Vec<Vec<(str, u64)>> = []
+        let s = a
+        found.push(b)
+        for e in found { lists.push(learn(c, w, s, e, truth)); s = e + 1 }
+        if all != truth { return in_all(lists.view_of()) }
+        for list in move lists { for x in move list { out.push(move x) } }
+        return out
+    }
+    if c.code(a) == 33 || (c.t[a].kind == bflog.lex.Kind.Word && c.word(a) == "not") { return learn(c, w, a + 1, b, !truth) }
+    // `(a = b)` is true if `a` is.
+    for j in c.top(a, b, [61], "") { let (path, next) = path_at(c, a, j); return if next == j && path.len() > 0 && truth { [(move path, SOME)] } else { move out } }
+    let equal = c.top(a, b, [0x3D3D, 0x213D, 0x3D7E, 0x3D3D3D], "")
+    if equal.len() == 1 {
+        let e = equal[0]
+        let op = c.code(e)
+        let same = truth == (op != 0x213D)
+        if op == 0x3D3D3D {
+            let (path, next) = path_at(c, e + 1, b)
+            if path.len() > 0 && next == b && truth { out.push((move path, type_named(c.word(e - 1)))) }
+            return out
+        }
+        let (path, next) = path_at(c, a, e)
+        if same && path.len() > 0 && next + 2 == e && c.word(next + 1) == "class" { return present(path, type_named(c.word(b - 1))) }
+        if path.len() == 0 || next != e || e + 1 >= c.t.len() { return out }
+        let k = c.t[e + 1].kind
+        if c.word(e + 1) == "nil" { return if same { [(move path, MISSING)] } else { present(path, ANY & ~MISSING) } }
+        else if same && (k == bflog.lex.Kind.Text || op == 0x3D7E) { out.push((move path, TEXT)) }
+        else if same && (k == bflog.lex.Kind.Number || c.word(e + 1) == "true" || c.word(e + 1) == "false") { out.push((move path, NUMBER | FLAG)) }
+        return out
+    }
+    let (path, next) = if c.code(a) == 40 && c.is_name(a + 1) && c.code(a + 2) == 61 && c.mate[a] != NONE { (c.word(a + 1), c.mate[a] + 1) } else { path_at(c, a, b) }
+    if path.len() > 0 && next == b { return if truth { present(path, SOME) } else { [(move path, MISSING | FALSE)] } }
+    // `A.b?(c)` and `B.include?(c)`: what passes is taken to be good.
+    if c.code(b - 1) == 41 && c.mate[b - 1] != NONE && c.mate[b - 1] > a {
+        let n = c.mate[b - 1] - 1
+        if truth && c.word(n).ends_with("?") {
+            let s = n + 2
+            for e in bflog.calls.cuts(c.t.view_of(), c.mate.view_of(), s, b - 1) {
+                let (p, z) = path_at(c, s, e)
+                if p.len() > 0 && z == e { for x in present(p, if c.word(n) == "include?" { TEXT } else { 0 }) { out.push((x.0.clone(), x.1)) } }
+                s = e + 1
+            }
+        }
+    }
+    if path.len() == 0 || !c.is_dot(next) { return out }
+    // `a.presence` is `a`, or missing.
+    if c.word(next + 1) == "presence" && c.is_dot(next + 2) { next += 2 }
+    // What holds for all `a.values` holds for all in `a`.
+    if c.word(next + 1) == "values" && c.is_dot(next + 2) && c.word(next + 3) == "all?" { next += 2 }
+    let name = c.word(next + 1)
+    let safe = c.code(next) == bflog.lex.SAFE_DOT
+    let after = next + 2
+    let arg = if c.code(after) == 40 { after + 1 } else { after }
+    let end = if c.code(after) == 40 && c.mate[after] != NONE { c.mate[after] + 1 } else { after }
+    if end == b || (c.code(after) != 40 && !c.is_dot(after)) {
+        if name == "is_a?" || name == "kind_of?" || name == "instance_of?" {
+            let last = arg
+            while c.code(last + 1) == 0x3A3A { last += 2 }
+            let types = type_named(c.word(last))
+            if truth { for x in present(path, types) { out.push((x.0.clone(), x.1)) } } else if types != 0 { out.push((move path, ANY & ~types)) }
+            return out
+        }
+        if name == "nil?" { return if truth { [(move path, MISSING)] } else { present(path, ANY & ~MISSING) } }
+        if name == "blank?" { return if truth { [(move path, BLANK)] } else { present(path, SOME) } }
+        if name == "present?" || name == "presence" { return if truth { present(path, SOME) } else { [(move path, BLANK)] } }
+        if name == "in?" { return if truth { [(move path, if c.code(arg) == 91 && c.t[arg + 1].kind != bflog.lex.Kind.Text { TEXT | NUMBER | FLAG } else { TEXT })] } else { move out } }
+        if name == "respond_to?" {
+            let on = bflog.calls.named(c.src, c.t.view_of(), std.num.min(arg, c.t.len() - 1))
+            if truth { out.push((move path, holders_of(w, on))) }
+            return out
+        }
+        if name == "match?" && truth { return [(move path, TEXT)] }
+    }
+    // `a.all? { |b| c }`
+    if truth && name == "all?" && c.code(after + 1) == 124 && c.code(after + 3) == 124 && c.opened.lookup(after) is .Some(r) {
+        let entry = c.word(after + 2)
+        for (p, k) in learn(c, w, after + 4, c.regions[r].to, true) { if p == entry { out.push(("$path[]", k)) } }
+        return out
+    }
+    // `a.to_s.match?(b)`, `a&.c`
+    if truth && name == "to_s" {
+        let last = c.word(next + 3)
+        let pattern = c.word(next + 5)
+        if last.starts_with("match") && pattern.starts_with("/") && !pattern.starts_with("/\\A") && !pattern.starts_with("/^") { return out }
+        return if last == "empty?" || last == "strip" { move out } else { [(move path, if last.contains("with?") || last == "match?" || last == "match" { TEXT } else { TEXT | NUMBER | FLAG })] }
+    }
+    if truth && safe { return present(path, ANY & ~MISSING) }
+    out
+}
+
+fn holders_of(core: Map<str, u64>, name: str) -> u64 {
+    let types = holders(nothing(), name)
+    if types != ANY { return types }
+    if bflog.lex.one_of(["each", "map"], name) { LIST | OBJECT } else { core.lookup(name) ?? 0 }
+}
+
+/// That `path` has one of these types, and so that what it is in is an object.
+fn present(path: str, types: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = [(path.clone(), types)]
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '[' && i > 0 && types & MISSING == 0 { out.push((path[0..i].clone(), OBJECT | LIST)) }
+    }
+    out
+}
+
+fn tell(mut out: Notes, facts: [(str, u64)], from: u64, to: u64, within: bool = false) { if from <= to { for (path, keep) in facts { out.facts.push(Fact { path: path.clone(), keep, from, to, within }) } } }
+
+/// The start of the operand that ends before the operator at token `i`, and the end of the one after it.
+fn operands(c: bflog.ruby.Code, i: u64, loose: bool) -> (u64, u64) {
+    let area = c.regions[c.place[i]]
+    let from = c.statement_start(i)
+    let end = c.statement_end(i + 1, area.to)
+    let j = from
+    while j < i {
+        let x = c.t[j]
+        let splits = x.code == 44 || x.code == 63 || (x.code == 58 && !(j > 0 && c.is_label(j - 1))) || x.code == bflog.lex.FAT_ARROW || bflog.calls.sets(x.code) || (x.kind == bflog.lex.Kind.If) || x.kind == bflog.lex.Kind.Loop || (x.code == bflog.lex.OR && c.code(i) == bflog.lex.AND)
+            || (x.kind == bflog.lex.Kind.Logic && !loose) || (x.kind == bflog.lex.Kind.Word && bflog.lex.one_of(["return", "raise", "next", "break"], c.word(j))) || (j > 0 && c.is_label(j - 1) && x.code == 58)
+        let next = if c.opened.lookup(j) is .Some(r) { if c.regions[r].what == bflog.ruby.What.If && c.regions[r].to > i { j + 1 } else { c.past(j) } } else { c.past(j) }
+        if splits { from = j + 1 }
+        j = next
+    }
+    let to = i + 1
+    while to < end {
+        let x = c.t[to]
+        if x.code == 44 || x.code == 63 || (x.code == 58 && !c.is_label(to - 1)) || (x.code == bflog.lex.OR && c.code(i) == bflog.lex.AND) || (x.kind == bflog.lex.Kind.Logic && !loose) { break }
+        to = c.past(to)
+    }
+    (from, to)
+}
+
+/// Reads the checks and assignments of the method. `answer` is set if it is a callback.
+fn notes(c: bflog.ruby.Code, core: Map<str, u64>, m: bflog.ruby.Method, answer: bool) -> Notes {
+    let out = Notes { facts: [], sets: [] }
+    let t = c.t.view_of()
+    for i in m.from..std.num.min(m.to, t.len) {
+        let x = t[i]
+        let area = c.regions[c.place[i]]
+        if x.kind == bflog.lex.Kind.If && c.word(i) != "elsif" && !c.is_label(i) {
+            let holds = c.word(i) == "if"
+            if c.opened.lookup(i) is .Some(b) {
+                let to = c.regions[c.regions[b].up].to
+                let leaving = true
+                let before: Vec<(str, u64)> = []
+                for r in b + 1..c.regions.len() {
+                    let arm = c.regions[r]
+                    if arm.open > c.regions[b].to { break }
+                    if arm.up != b { continue }
+                    tell(mut out, before.view_of(), arm.open, arm.to)
+                    let otherwise = t[arm.open].kind == bflog.lex.Kind.Else
+                    let truth = if arm.open == i { holds } else { true }
+                    if !otherwise {
+                        tell(mut out, learn(c, core, arm.open + 1, arm.body, truth).view_of(), arm.body, arm.to)
+                        leaving = leaving && c.leaves(arm.body, arm.to, answer)
+                        for f in learn(c, core, arm.open + 1, arm.body, !truth) { before.push((f.0.clone(), f.1)) }
+                        if leaving { tell(mut out, learn(c, core, arm.open + 1, arm.body, !truth).view_of(), c.regions[b].to, to) }
+                    }
+                }
+            } else {
+                let end = c.statement_end(i + 1, area.to)
+                let s = c.statement_start(i)
+                tell(mut out, learn(c, core, i + 1, end, holds).view_of(), s, i)
+                // Not with another condition behind it: `raise a unless b if c`.
+                let more = end < area.to && !t[end].first && (t[end].kind == bflog.lex.Kind.If || t[end].kind == bflog.lex.Kind.Loop || t[end].kind == bflog.lex.Kind.Catch)
+                if !more && c.exits(s, i, answer) { tell(mut out, learn(c, core, i + 1, end, !holds).view_of(), end, area.to) }
+            }
+        }
+        if x.kind == bflog.lex.Kind.Switch {
+            let (path, next) = path_at(c, i + 1, t.len)
+            let b = c.opened.lookup(i) ?? 0
+            if i + 1 < t.len && (t[i + 1].first || t[i + 1].code == 59) {
+                let before: Vec<(str, u64)> = []
+                for r in b + 1..c.regions.len() {
+                    let arm = c.regions[r]
+                    if arm.open > c.regions[b].to { break }
+                    if arm.up != b { continue }
+                    tell(mut out, before.view_of(), arm.open, arm.to)
+                    if t[arm.open].kind != bflog.lex.Kind.Case || c.word(arm.open) != "when" { continue }
+                    tell(mut out, learn(c, core, arm.open + 1, arm.body, true).view_of(), arm.body, arm.to)
+                    for f in learn(c, core, arm.open + 1, arm.body, false) { before.push((f.0.clone(), f.1)) }
+                }
+            }
+            else if path.len() > 0 && next < t.len && (t[next].first || t[next].code == 59) {
+                for r in b + 1..c.regions.len() {
+                    let arm = c.regions[r]
+                    if arm.open > c.regions[b].to { break }
+                    if arm.up != b || t[arm.open].kind != bflog.lex.Kind.Case { continue }
+                    let types: u64 = 0
+                    let s = arm.open + 1
+                    for e in bflog.calls.cuts(t, c.mate.view_of(), s, arm.body) {
+                        if s >= t.len { break }
+                        types |= if t[s].kind == bflog.lex.Kind.Text { TEXT } else if t[s].kind == bflog.lex.Kind.Number { NUMBER } else if c.word(s) == "nil" { MISSING } else { type_named(c.word(e - 1)) }
+                        s = e + 1
+                    }
+                    tell(mut out, present(path, types).view_of(), arm.body, arm.to)
+                }
+            }
+        }
+        let tight = x.code == bflog.lex.AND || x.code == bflog.lex.OR
+        if tight || x.kind == bflog.lex.Kind.Logic {
+            let (from, to) = operands(c, i, !tight)
+            tell(mut out, learn(c, core, from, i, x.code == bflog.lex.AND || c.word(i) == "and").view_of(), i + 1, to, true)
+            // `a or return`
+            if c.exits(i + 1, to, answer) && !(c.word(i) == "and") && x.code != bflog.lex.AND { tell(mut out, learn(c, core, from, i, true).view_of(), to, area.to) }
+        }
+        if x.code == 63 && i > 0 && t[i - 1].end < x.start {
+            let (from, to) = operands(c, i, false)
+            tell(mut out, learn(c, core, from, i, true).view_of(), i + 1, to, true)
+            let end = c.statement_end(i + 1, area.to)
+            if to < t.len && t[to].code == 58 { tell(mut out, learn(c, core, from, i, false).view_of(), to + 1, end, true) }
+        }
+        if (x.code == 123 || x.kind == bflog.lex.Kind.Do) && c.code(i + 1) == 124 { block_names(mut out, c, i) }
+        if !bflog.calls.sets(x.code) || i == m.from { continue }
+        assignment(mut out, c, core, i, area)
+    }
+    out
+}
+
+/// The notes of a method, and its facts if an answer to the request ends it.
+fn noted(c: bflog.ruby.Code, m: bflog.ruby.Method) -> (Notes, Vec<Fact>) {
+    let none: Map<str, u64> = Map.new()
+    let Notes { facts } = notes(c, none, m, true)
+    (notes(c, none, m, false), move facts)
+}
+
+/// `{ |a, b|` at token `i`.
+fn block_names(mut out: Notes, c: bflog.ruby.Code, i: u64) {
+    let to = i + 2
+    while to < c.t.len() && c.code(to) != 124 { to = c.past(to) }
+    let list = bflog.calls.cuts(c.t.view_of(), c.mate.view_of(), i + 2, std.num.min(to, c.t.len()))
+    let s = i + 2
+    for n in 0..list.len() {
+        if c.is_name(s) && s + 1 == list[n] { out.sets.push(Set { path: c.word(s), at: to, from: i, to, sure: true, how: .Entry, nth: n, count: list.len() }) }
+        else if c.code(s) == 40 && c.is_name(s + 1) && c.code(s + 2) == 44 && c.is_name(s + 3) && c.mate[s] == s + 4 {
+            for k in [1u64, 2] { out.sets.push(Set { path: c.word(s + 2 * k - 1), at: to, from: i, to, sure: true, how: .Entry, nth: n, count: list.len(), pair: k }) }
+        }
+        else { for j in s..list[n] { if c.is_name(j) { out.sets.push(Set { path: c.word(j), at: to, from: i, to, sure: true, how: .Unknown }) } } }
+        s = list[n] + 1
+    }
+}
+
+/// The `=` or `||=` at token `i`.
+fn assignment(mut out: Notes, c: bflog.ruby.Code, core: Map<str, u64>, i: u64, area: bflog.ruby.Region) {
+    let t = c.t.view_of()
+    let end = c.statement_end(i + 1, area.to)
+    let (names, several) = bflog.calls.assigned(c.src, t, c.mate.view_of(), i)
+    if several { for j in names { if c.is_name(j) || c.word(j).starts_with("@") { out.sets.push(Set { path: c.word(j), at: end, from: i + 1, to: end, sure: true, how: .Unknown }) } }; return }
+    // Back over `[:a][:b]`.
+    let s = i - 1
+    while s > 0 && t[s].code == 93 && c.mate[s] != NONE && c.mate[s] > 0 { s = c.mate[s] - 1 }
+    if s > 0 && (c.is_dot(s - 1) || t[s - 1].kind == bflog.lex.Kind.Fn) { return }
+    let (path, next) = path_at(c, s, i)
+    if path.len() == 0 || next != i { return }
+    let modifier = end < t.len && t[end].kind == bflog.lex.Kind.If && !t[end].first
+    let spare = ANY
+    if modifier {
+        let last = c.statement_end(end + 1, area.to)
+        for (p, k) in learn(c, core, end + 1, last, c.word(end) != "if") { if p == path { spare &= k } }
+    }
+    let op = t[i].code
+    out.sets.push(Set { path: move path, at: end, from: i + 1, to: end, sure: !modifier, spare, how: if op == 61 { How.Value } else if op == bflog.lex.OR_SET { How.Default } else { How.Unknown } })
+}
+
+/// `A` for a method in `A.class_eval do`.
+fn opened_class(c: bflog.ruby.Code, m: bflog.ruby.Method) -> str {
+    let around = c.regions[c.regions[m.area].up].up
+    if c.regions[around].what != bflog.ruby.What.Do { return "" }
+    let i = c.regions[around].open
+    if i > 2 && c.word(i - 1) == "class_eval" { c.word(i - 3) } else { "" }
+}
+
+/// The checks that hold wherever the method ends, and the callbacks of each class.
+fn outline(move code: bflog.ruby.Code, path: str) -> Part {
+    let out = Part { path: path.clone(), answers: [], blocks: [], callbacks: [], web: [], notes: [], core: [], code: move code }
+    let c: view bflog.ruby.Code = out.code
+    let answers: Vec<Vec<Fact>> = []
+    let blocks: Vec<Block> = []
+    let callbacks: Vec<Callback> = []
+    let web: Vec<str> = []
+    let notes_list: Vec<Notes> = []
+    let core: Vec<(str, u64)> = []
+    let none: Map<str, u64> = Map.new()
+    for m in c.methods {
+        let (n, facts) = noted(c, m)
+        answers.push(move facts)
+        let into = opened_class(c, m)
+        for (class, types) in CORE { if m.class == class || into == class { core.push((m.name.clone(), types)) } }
+        if m.class == "Object" || m.class == "Kernel" { core.push((m.name.clone(), ANY)) }
+        notes_list.push(move n)
+    }
+    for i in 0..c.t.len() {
+        let sets = bflog.lex.one_of(SETTERS, c.word(i))
+        if !(c.t[i].first || c.code(i - 1) == 59) || !(sets || bflog.lex.one_of(CALLBACKS, c.word(i))) { continue }
+        let end = c.statement_end(i, c.regions[c.place[i]].to)
+        let class = if c.class_of(i) is .Some(k) { c.classes[k].name.clone() } else { "" }
+        if sets {
+            let to = i + 1
+            while to < end && !c.is_label(to) { to += 1 }
+            if bflog.lex.one_of(words_in(c, i + 1, to), "params") { web.push(move class) }
+            continue
+        }
+        let when = Callback { class: class.clone(), name: "", only: [], except: [], skips: c.word(i).starts_with("skip_"), sure: !(end < c.t.len() && !c.t[end].first && c.t[end].kind == bflog.lex.Kind.If), early: c.word(i).starts_with("prepend_") }
+        let names: Vec<str> = []
+        // `before_action { a }`, `before_action -> { a }`
+        let bodies: Vec<u64> = []
+        let last = i + 1
+        while last < end && c.t[last].kind != bflog.lex.Kind.Do && !(c.code(last) == 123 && (last == i + 1 || c.code(last - 1) == 41)) {
+            if !is_lambda(c, last) { last += 1; continue }
+            let body = last + 1
+            while body < end && c.t[body].kind != bflog.lex.Kind.Do && c.code(body) != 123 { body = c.past(body) }
+            if c.code(last - 1) != 58 && c.code(last - 1) != bflog.lex.FAT_ARROW { bodies.push(body) }
+            last = c.past(std.num.min(body, end - 1))
+        }
+        if last < end { bodies.push(last) }
+        last = std.num.min(last, end)
+        for open in bodies {
+            let .Some(b) = c.opened.lookup(open) else { continue }
+            let name = "${out.path}:$open"
+            let m = bflog.ruby.Method { class: class.clone(), shared: false, own: false, name: name.clone(), area: b, from: open + 1, to: c.regions[b].to, names: [] }
+            let (n, facts) = noted(c, m)
+            blocks.push(Block { notes: move n, answers: move facts, method: move m })
+            names.push(move name)
+        }
+        let from = if c.code(i + 1) == 40 && c.mate[i + 1] != NONE { i + 2 } else { i + 1 }
+        let s = from
+        for e in bflog.calls.cuts(c.t.view_of(), c.mate.view_of(), from, if from == i + 2 { std.num.min(c.mate[i + 1], last) } else { last }) {
+            if s >= e { continue }
+            if is_lambda(c, s) { s = e + 1; continue }
+            let label = c.is_label(s) || c.code(s + 1) == bflog.lex.FAT_ARROW
+            let option = if c.is_label(s) { c.word(s) } else { bflog.calls.named(c.src, c.t.view_of(), s) }
+            if c.code(s) == 123 { when.sure = false; s = e + 1; continue }
+            let words = words_in(c, if label { s + 2 } else { s }, e)
+            if !label { for n in words { names.push(n.clone()) } }
+            else if option == "only" || option == "except" {
+                if words.len() == 0 { when.sure = false }
+                for n in words { if option == "only" { when.only.push(n.clone()) } else { when.except.push(n.clone()) } }
+            }
+            else if option != "raise" { when.sure = false }
+            s = e + 1
+        }
+        for n in names { let one = when.clone(); one.name = n.clone(); callbacks.push(move one) }
+    }
+    Part { answers: move answers, blocks: move blocks, callbacks: move callbacks, web: move web, notes: move notes_list, core: move core, ..move out }
+}
+
+/// Whether `->`, `lambda` or `proc` is at token `i`.
+fn is_lambda(c: bflog.ruby.Code, i: u64) -> bool { c.code(i) == bflog.lex.THIN_ARROW || (bflog.lex.one_of(["lambda", "proc"], c.word(i)) && !c.is_label(i)) }
+
+/// The names in `:a`, `[:a, :b]` and `%i[a b]`.
+pub fn words_in(c: bflog.ruby.Code, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..to {
+        if c.t[i].kind != bflog.lex.Kind.Text { continue }
+        let w = c.word(i)
+        if w.len() > 3 && w.byte(0) == '%' && (w.byte(1) == 'i' || w.byte(1) == 'w') {
+            let from: u64 = 3
+            for k in 3..w.len() { if w.byte(k) == ' ' || k + 1 == w.len() { if k > from { out.push(w[from..k].clone()) }; from = k + 1 } }
+            continue
+        }
+        let name = bflog.calls.named(c.src, c.t.view_of(), i)
+        if name.len() > 0 { out.push(move name) }
+    }
+    out
+}
+
+/// The types that `path` may still have at token `i`.
+fn narrow(p: Part, f: Frame, o: Out, path: str, i: u64, types: u64) -> u64 {
+    if path.len() == 0 || types == 0 { return types }
+    let left = types
+    for (x, keep) in f.checked { if x == path { left &= keep } }
+    for list in [p.notes[f.method].facts.view_of(), o.failed.view_of()] { for x in list { if x.from <= i && i < x.to && x.path == path && !is_reset(p, f, path, x.from, i) { left &= x.keep } } }
+    left
+}
+
+/// Whether `path` or what it is in is set between two tokens.
+fn is_reset(p: Part, f: Frame, path: str, from: u64, to: u64) -> bool {
+    for s in p.notes[f.method].sets { if s.at > from && s.at <= to && (s.path == path || path.starts_with("${s.path}[") || path.starts_with("${s.path}.")) { return true } }
+    false
+}
+
+/// The value of set `n`.
+fn worth(p: Part, w: World, f: Frame, mut o: Out, n: u64) -> Value {
+    if o.memo.lookup(n) is .Some(v) { return copy(v) }
+    let s: view Set = p.notes[f.method].sets[n]
+    let v = Value {}
+    o.memo.insert(n, Value {})
+    if s.how == How.Value || s.how == How.Default { v = evaluate(p, w, f, mut o, s.from, s.to) }
+    if s.how == How.Entry {
+        let (of, name, list) = if o.blocks.lookup(s.from) is .Some(b) { (copy(b.0), b.1.clone(), b.2.clone()) } else { (Value {}, "", "") }
+        let numbered = name == "each_with_index" || name == "each_with_object"
+        if name == "tap" || name == "then" || name == "yield_self" { v = move of }
+        else if s.pair != 1 && bflog.lex.one_of(EACH, name) && of.rest != 0 && (if numbered { s.nth == 0 } else { s.nth + 1 == s.count }) { v = part(if list.len() > 0 { narrow(p, f, o, "$list[]", s.from, of.rest) } else { of.rest }, true, of.from) }
+    }
+    o.memo.insert(n, copy(v))
+    v
+}
+
+/// What `path` is worth at token `i`, where `base` is what it is worth if nothing sets it.
+fn read(p: Part, w: World, f: Frame, mut o: Out, path: str, i: u64, base: Value) -> Value {
+    let out = Value {}
+    let keep = ANY
+    let sure = false
+    let sets: view Vec<Set> = p.notes[f.method].sets
+    let n = sets.len()
+    while n > 0 && !sure {
+        n -= 1
+        if sets[n].at > i || sets[n].path != path { continue }
+        let .Some(always) = p.code.reaches(p.code.place[std.num.min(sets[n].at, p.code.t.len()) - 1], i) else { continue }
+        let v = worth(p, w, f, mut o, n)
+        v.types &= keep
+        out = either(out, v)
+        if sets[n].how == How.Default { keep &= ~MISSING; continue }
+        if always && sets[n].sure { sure = true } else { keep &= sets[n].spare }
+    }
+    if !sure { let b = with_types(base, base.types & keep); out = either(out, b) }
+    if path.ends_with("]") { return out }
+    // `a[:b] = c`
+    for k in 0..sets.len() {
+        if sets[k].at > i || !sets[k].path.starts_with("$path[:") { continue }
+        let key = sets[k].path[path.len() + 1..sets[k].path.len() - 1].clone()
+        if key.contains("[") || p.code.reaches(p.code.place[std.num.min(sets[k].at, p.code.t.len()) - 1], i) is .None { continue }
+        let v = worth(p, w, f, mut o, k)
+        let list: Vec<(str, u64)> = []
+        let known = false
+        for (x, t) in out.keys { if x == key { known = true; list.push((x.clone(), t | v.types)) } else { list.push((x.clone(), t)) } }
+        if !known { list.push((move key, v.types)) }
+        out.keys = move list
+        if out.from.len() == 0 { out.from = v.from.clone() }
+    }
+    out
+}
+
+/// The value of the expression in `from..to`.
+fn evaluate(p: Part, w: World, f: Frame, mut o: Out, from: u64, to: u64) -> Value {
+    let c: view bflog.ruby.Code = p.code
+    let a = from
+    let b = std.num.min(to, c.t.len())
+    while a + 1 < b && c.code(a) == 40 && c.mate[a] == b - 1 { a += 1; b -= 1 }
+    if a >= b { return Value {} }
+    if c.opened.lookup(a) is .Some(r) { if !c.regions[r].arm { return if c.regions[r].to + 1 >= b { last_value(p, w, f, mut o, a, b) } else { Value {} } } }
+    for q in c.top(a, b, [63], "") {
+        if c.t[q - 1].end == c.t[q].start { continue }
+        for z in c.top(q + 1, b, [58], "") { if c.is_label(z - 1) && c.t[z].end < c.t[std.num.min(z + 1, b - 1)].start && z != q + 2 { continue }; return either(evaluate(p, w, f, mut o, q + 1, z), evaluate(p, w, f, mut o, z + 1, b)) }
+        return Value {}
+    }
+    let ors = c.top(a, b, [bflog.lex.OR], "or")
+    if ors.len() > 0 {
+        let out = Value {}
+        let s = a
+        ors.push(b)
+        for k in 0..ors.len() {
+            let v = evaluate(p, w, f, mut o, s, ors[k])
+            if k + 1 < ors.len() { v.types &= SOME }
+            out = either(out, v)
+            s = ors[k] + 1
+        }
+        return out
+    }
+    let ands = c.top(a, b, [bflog.lex.AND], "and")
+    if ands.len() > 0 { let v = evaluate(p, w, f, mut o, ands[ands.len() - 1] + 1, b); if v.types != 0 { v.types |= MISSING }; return v }
+    let s = chain(p, w, f, mut o, a)
+    if s.next == b { copy(s.value) } else { Value {} }
+}
+
+/// The value of the last statement in `from..to`.
+fn last_value(p: Part, w: World, f: Frame, mut o: Out, from: u64, to: u64) -> Value {
+    let c: view bflog.ruby.Code = p.code
+    let all = c.statements(from, std.num.min(to, c.t.len()))
+    if all.len() == 0 { return Value {} }
+    let (s, end, _) = all[all.len() - 1]
+    if c.opened.lookup(s) is .Some(b) {
+        if !c.regions[b].arm && c.regions[b].to + 1 >= end {
+            let out = Value {}
+            for r in b + 1..c.regions.len() { if c.regions[r].open > c.regions[b].to { break }; if c.regions[r].up == b { let v = last_value(p, w, f, mut o, c.regions[r].body, c.regions[r].to); out = either(out, v) } }
+            return out
+        }
+    }
+    evaluate(p, w, f, mut o, if c.word(s) == "return" { s + 1 } else { s }, end)
+}
+
+/// The arguments of the call of the method named at token `n`, and the token after them.
+fn arguments(c: bflog.ruby.Code, n: u64) -> (u64, u64, u64) {
+    let i = n + 1
+    if i >= c.t.len() || c.t[i].first { return (i, i, i) }
+    if c.code(i) == 40 && c.t[i].start == c.t[n].end && c.mate[i] != NONE { return (i + 1, c.mate[i], c.mate[i] + 1) }
+    let x = c.t[i]
+    let value = (c.is_name(i) && x.kind != bflog.lex.Kind.Word) || c.is_label(i) || c.word(i).starts_with("@") || x.kind == bflog.lex.Kind.Number || (x.kind == bflog.lex.Kind.Text && c.src.byte(x.start) != '}')
+    if !value || x.start == c.t[n].end || c.is_label(n) { return (i, i, i) }
+    let to = c.statement_end(i, c.regions[c.place[i]].to)
+    // A block belongs to the command.
+    let j = i
+    while j < to { if c.t[j].kind == bflog.lex.Kind.Do || c.t[j].kind == bflog.lex.Kind.Logic || c.t[j].kind == bflog.lex.Kind.Word && c.word(j) == "then" { to = j; break }; j = c.past(j) }
+    (i, to, to)
+}
+
+/// Notes that `path` only has the types in `keep` after token `i`.
+fn hold(p: Part, f: Frame, mut o: Out, i: u64, path: str, keep: u64) {
+    let c: view bflog.ruby.Code = p.code
+    let area = c.regions[c.sure_of(i)]
+    o.failed.push(Fact { path: path.clone(), keep, from: i + 1, to: area.to })
+    let ends = false
+    for j in area.open..i { if c.t[j].kind == bflog.lex.Kind.Word && bflog.lex.one_of(["return", "next", "break"], c.word(j)) { ends = true } }
+    if ends { return }
+    if c.methods[f.method].area == c.sure_of(i) { o.proved.push((path.clone(), keep)); return }
+    // `a.each { |b| b.c }` holds for each `b` in `a`.
+    for s in p.notes[f.method].sets {
+        if s.how != How.Entry || s.path != path || s.from != area.open || s.pair != 0 { continue }
+        if o.blocks.lookup(s.from) is .Some(b) { if b.2.len() > 0 && bflog.lex.one_of(EACH, b.1) { o.failed.push(Fact { path: "${b.2}[]", keep, from: area.to, to: c.regions[c.sure_of(s.from)].to }) } }
+    }
+}
+
+/// After the call of the method named at token `n`, notes what that method needs of `self` and of its arguments in `from..to`.
+fn needs_of(p: Part, w: World, f: Frame, mut o: Out, on: str, n: u64, from: u64, to: u64) {
+    let c: view bflog.ruby.Code = p.code
+    let class = c.methods[f.method].class.clone()
+    let found = targets(w, class, on, c.word(n))
+    if found.len() != 1 || c.is_rescued(n) { return }
+    // `b = c` in a method `b` is a variable.
+    if on == "" { for s in p.notes[f.method].sets { if s.path == c.word(n) { return } } }
+    let (g, m) = found[0]
+    let .Some(list) = w.proved.lookup("$g:$m") else { return }
+    for (path, keep) in list {
+        let here = carried(c, w, class, on, "$g:$m", path, from, to)
+        if here.len() > 0 { hold(p, f, mut o, if from < to { to } else { n }, here, keep) }
+    }
+}
+
+/// Where the name at the start of a path ends.
+fn root_of(path: str) -> u64 {
+    let end: u64 = 0
+    while end < path.len() && path.byte(end) != '[' && path.byte(end) != '.' { end += 1 }
+    end
+}
+
+/// How `path` of the method `key` is written where that is called on `on` with the arguments in `from..to`. Empty if it cannot be.
+fn carried(c: bflog.ruby.Code, w: World, class: str, on: str, key: str, path: str, from: u64, to: u64) -> str {
+    let end = root_of(path)
+    let root = path[0..end]
+    let here = if on == "" && w.names.lookup("$key:$root") is .None && (root == "params" || w.methods.lookup("$class|$root") is .Some(_)) { root.clone() } else { "" }
+    let s = from
+    let nth: u64 = 0
+    for e in bflog.calls.cuts(c.t.view_of(), c.mate.view_of(), from, to) {
+        let label = c.is_label(s)
+        let (written, next) = path_at(c, if label && s + 2 < e { s + 2 } else { s }, e)
+        if next == e && written.len() > 0 && w.names.lookup("$key:$root") is .Some(x) { if (if label { c.word(s) == root } else { x == nth }) { here = move written } }
+        if !label { nth += 1 }
+        s = e + 1
+    }
+    if here.len() > 0 { "$here${path[end..path.len()]}" } else { "" }
+}
+
+/// The method that `name` is in a class, as `file:method`: the nearest one. With `own`, it is one of the class itself.
+fn nearest(w: World, class: str, name: str, own: bool) -> Option<str> {
+    let .Some(line) = w.lines.lookup(class) else { return .None }
+    for x in line {
+        let .Some(list) = w.methods.lookup("$x|$name") else { continue }
+        let found: Vec<str> = []
+        for (g, m) in list { if (w.own.lookup("$g:$m") is .Some(_)) == own { found.push("$g:$m") } }
+        if found.len() > 1 { return .None }
+        if found.len() == 1 { return .Some(found[0].clone()) }
+    }
+    .None
+}
+
+/// The method with checks that is called as `name` on `on` in method `m`. None if a class that builds on this one has another.
+fn checker(w: World, m: bflog.ruby.Method, on: str, name: str) -> Option<str> {
+    if w.checked.lookup(name) is .None { return .None }
+    if on.len() == 0 { return if w.replaced.lookup("${m.class}|$name") is .Some(_) { .None } else { nearest(w, m.class, name, m.own) } }
+    let found = targets(w, m.class, on, name)
+    if found.len() == 1 { .Some("${found[0].0}:${found[0].1}") } else { .None }
+}
+
+/// Whether `name` is a variable or a parameter.
+fn is_local(m: bflog.ruby.Method, sets: [Set], name: str) -> bool {
+    for x in m.names { if x.name == name { return true } }
+    for s in sets { if s.path == name { return true } }
+    false
+}
+
+/// What it says of `params` that the method `name` gave back one of the types in `keep`.
+fn said(w: World, m: bflog.ruby.Method, sets: [Set], name: str, keep: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    if name.contains("[") || is_local(m, sets, name) { return out }
+    let .Some(key) = checker(w, m, "", name) else { return out }
+    let .Some(x) = w.checks.lookup(key) else { return out }
+    if keep & (MISSING | FALSE) == 0 { for (path, k) in x.yes { out.push((path.clone(), k)) } }
+    else if keep & ~(MISSING | FALSE) == 0 { for (path, k) in x.no { out.push((path.clone(), k)) } }
+    out
+}
+
+/// Where a method, or with `block` a callback without a name, is left between two tokens. With `answer`, a way out with an answer to the request does not count.
+fn ways_out(c: bflog.ruby.Code, from: u64, to: u64, answer: bool, block: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    // The end of the first statement in a region that answers.
+    let done: Map<u64, u64> = Map.new()
+    for j in from..std.num.min(to, c.t.len()) {
+        if c.t[j].kind != bflog.lex.Kind.Word || c.is_label(j) || !(c.word(j) == "return" || (block && bflog.lex.one_of(["next", "break"], c.word(j)))) { continue }
+        if !answer { out.push(j); continue }
+        let k = c.statement_start(j)
+        let fine = false
+        while !fine && k < c.t.len() && (k <= j || !c.t[k].first) { fine = c.answers(k) || c.word(k) == "performed?"; k += 1 }
+        // `render a` and `return` as two statements.
+        let r = c.place[j]
+        if !fine && done.lookup(r) is .None {
+            let first = NONE
+            for (s, end, last) in c.statements(c.regions[r].body, c.regions[r].to) { if first == NONE && end == last && c.exits(s, end, true) { first = end } }
+            done.insert(r, first)
+        }
+        if !fine && (done.lookup(r) ?? NONE) > j { out.push(j) }
+    }
+    out
+}
+
+/// The facts in `all` that hold once the code in `from..to` is done, which is left early at `ways`. `ends` is set if it may reach its end.
+fn lasting(all: [Told], from: u64, to: u64, ways: [u64], ends: bool) -> Vec<Told> {
+    let out: Vec<Told> = []
+    let paths: Vec<str> = []
+    let at: Map<str, Vec<u64>> = Map.new()
+    for n in 0..all.len {
+        if all[n].fact.from > to || all[n].fact.to < from { continue }
+        let list: Vec<u64> = at.remove(all[n].fact.path) ?? []
+        if list.len() == 0 { paths.push(all[n].fact.path.clone()) }
+        list.push(n)
+        at.insert(all[n].fact.path.clone(), move list)
+    }
+    for path in paths {
+        let .Some(list) = at.lookup(path) else { continue }
+        // The types it may have at the first way out, at the first two, and so on.
+        let left: Vec<u64> = [0]
+        let types: u64 = 0
+        for j in ways {
+            let here = ANY
+            if types != ANY { for n in list { if all[n].fact.from <= j && j < all[n].fact.to { here &= all[n].fact.keep } } }
+            // Of the blank ones an empty list does not count: who lets them out rarely means it.
+            types |= if here == BLANK { MISSING | FALSE } else { here }
+            left.push(types)
+        }
+        for n in list {
+            let x: view Fact = all[n].fact
+            if ends && (x.within || x.to < to) { continue }
+            let k: u64 = 0
+            while ends && k < ways.len && ways[k] < x.from { k += 1 }
+            let keep = if ends { x.keep | left[k] } else { types }
+            if keep != ANY && keep != 0 { out.push(Told { fact: Fact { path: path.clone(), keep, from: x.from, to: x.to }, by: all[n].by.clone() }) }
+        }
+    }
+    out
+}
+
+/// Whether the code in `from..to` may reach its end.
+fn may_end(c: bflog.ruby.Code, from: u64, to: u64, answer: bool) -> bool {
+    for (s, end, last) in c.statements(from, to) {
+        if last != end { continue }
+        if c.exits(s, end, answer) && c.top(s, end, [bflog.lex.AND], "and").len() == 0 { return false }
+        // `if a … else … end` where no arm goes on.
+        let .Some(r) = c.opened.lookup(s) else { continue }
+        if c.regions[r].what != bflog.ruby.What.If || c.past(s) < end { continue }
+        let other = false
+        let on = false
+        for k in r + 1..c.regions.len() {
+            let x = c.regions[k]
+            if x.open >= c.regions[r].to || on { break }
+            if x.up != r { continue }
+            if c.t[x.open].kind == bflog.lex.Kind.Else { other = true }
+            on = may_end(c, x.body, x.to, answer)
+        }
+        if other && !on { return false }
+    }
+    true
+}
+
+/// Whether the `rescue` arms of a method all raise or, with `answer`, answer. A `return` in its `ensure` stops any error.
+fn arms_leave(c: bflog.ruby.Code, m: bflog.ruby.Method, answer: bool) -> bool {
+    if m.to >= c.t.len() || (c.t[m.to].kind != bflog.lex.Kind.Catch && c.t[m.to].kind != bflog.lex.Kind.Try) { return true }
+    let up = c.regions[m.area].up
+    for r in m.area + 1..c.regions.len() {
+        let x = c.regions[r]
+        if x.open >= c.regions[up].to { break }
+        if x.up != up { continue }
+        if c.t[x.open].kind == bflog.lex.Kind.Try { if ways_out(c, x.body, x.to, false, false).len() > 0 { return false }; continue }
+        if c.t[x.open].kind != bflog.lex.Kind.Catch || may_end(c, x.body, x.to, answer) || ways_out(c, x.body, x.to, answer, false).len() > 0 { return false }
+    }
+    true
+}
+
+/// The region that token `i` always runs in, around `(a)` and `begin a end` too.
+fn area_of(c: bflog.ruby.Code, i: u64) -> u64 {
+    let r = c.sure_of(i)
+    while c.regions[r].what == bflog.ruby.What.Try && c.regions[r].arm && c.regions[c.regions[r].up].open == c.regions[r].open { r = c.regions[c.regions[r].up].up }
+    r
+}
+
+/// How `path` begins with `params` or a parameter, which it had when the method began. `at` is a token at which it is known.
+fn origin(c: bflog.ruby.Code, m: bflog.ruby.Method, sets: [Set], path: str, at: u64) -> str {
+    let end = root_of(path)
+    let root = path[0..end]
+    let web = root == "params" && end < path.len()
+    if web || (for x in m.names { if x.name == root { break true } } else { false }) {
+        for s in sets { if (!web || s.at > at) && (s.path == path || path.starts_with("${s.path}[")) { return "" } }
+        return path.clone()
+    }
+    // `a = params[:b]`
+    let from = NONE
+    for n in 0..sets.len { if sets[n].path == root { if from != NONE || sets[n].how != How.Value || !sets[n].sure { return "" }; from = n } }
+    if from == NONE || sets[from].from >= c.t.len() || !(c.reaches(area_of(c, sets[from].from), at - 1) ?? false) { return "" }
+    let (same, next) = path_at(c, sets[from].from, sets[from].to)
+    if next != sets[from].to || same.len() == 0 || same[0..root_of(same)] == root { return "" }
+    let first = origin(c, m, sets, same, sets[from].at)
+    if first.len() > 0 { "$first${path[end..path.len()]}" } else { "" }
+}
+
+/// What is known in a method from the checks of those it calls: what holds, and what holds unless the request has an answer.
+fn known(p: Part, w: World, m: bflog.ruby.Method, n: Notes, answers: [Fact]) -> (Vec<Told>, Vec<Told>) {
+    let c: view bflog.ruby.Code = p.code
+    let now: Vec<Told> = []
+    let later: Vec<Told> = []
+    // Calls of methods that change `params`.
+    let swaps: Vec<(u64, str)> = []
+    for x in answers {
+        later.push(Told { fact: x.clone(), by: "" })
+        for (path, keep) in said(w, m, n.sets.view_of(), x.path, x.keep) { later.push(Told { fact: Fact { path: path.clone(), keep, from: x.from, to: x.to, within: x.within }, by: "" }) }
+    }
+    for i in m.from..std.num.min(m.to, c.t.len()) {
+        if !c.is_name(i) || c.is_label(i) || (i > 0 && (c.is_dot(i - 1) || c.code(i - 1) == 0x3A3A || c.t[i - 1].kind == bflog.lex.Kind.Fn)) { continue }
+        let k = i
+        let on = ""
+        if bflog.lex.is_upper(c.src.byte(c.t[i].start)) {
+            while c.code(k + 1) == 0x3A3A && c.is_name(k + 2) && bflog.lex.is_upper(c.src.byte(c.t[k + 2].start)) { k += 2 }
+            on = c.src[c.t[i].start..c.t[k].end].clone()
+            if !c.is_dot(k + 1) { continue }
+            k += 2
+        } else if c.word(i) == "self" && c.is_dot(i + 1) { k = i + 2 }
+        let name = c.word(k)
+        if on.len() == 0 && w.swapped.lookup(name) is .Some(_) { if nearest(w, m.class, name, m.own) is .Some(key) { if w.swaps.lookup(key) is .Some(list) { for path in list { swaps.push((i, path.clone())) } } } }
+        let .Some(key) = checker(w, m, on, name) else { continue }
+        let .Some(x) = w.checks.lookup(key) else { continue }
+        if (x.after.len() == 0 && x.answered.len() == 0) || !c.always(i) || c.is_rescued(k) { continue }
+        if on.len() == 0 && is_local(m, n.sets.view_of(), name) { continue }
+        let (from, to, next) = arguments(c, k)
+        let stop = c.regions[c.sure_of(i)].to
+        for r in x.after { let here = carried(c, w, m.class, on, key, r.path, from, to); if here.len() > 0 { now.push(Told { fact: Fact { path: move here, keep: r.keep, from: next, to: stop }, by: r.by.clone() }) } }
+        for r in x.answered { let here = carried(c, w, m.class, on, key, r.path, from, to); if here.len() > 0 { later.push(Told { fact: Fact { path: move here, keep: r.keep, from: next, to: stop }, by: r.by.clone() }) } }
+    }
+    let asked: Vec<(u64, u64)> = []
+    for f in n.facts { if f.path == "performed?" && f.keep & ~(MISSING | FALSE) == 0 { asked.push((f.from, f.to)) } }
+    for x in later {
+        let known_to: u64 = 0
+        for (from, to) in asked {
+            if x.fact.from > from || from >= x.fact.to || to <= known_to || (for s in n.sets { if s.at > x.fact.from && s.at <= from && (s.path == x.fact.path || x.fact.path.starts_with("${s.path}[")) { break true } } else { false }) { continue }
+            now.push(Told { fact: Fact { from, to: std.num.min(to, x.fact.to), ..x.fact.clone() }, by: x.by.clone() })
+            known_to = to
+        }
+    }
+    for f in n.facts {
+        for (path, keep) in said(w, m, n.sets.view_of(), f.path, f.keep) { now.push(Told { fact: Fact { path: path.clone(), keep, from: f.from, to: f.to, within: f.within }, by: "" }) }
+    }
+    // What a block makes sure of for each entry holds for all.
+    let entries = entries_of(c, n, now.view_of())
+    for x in move entries { now.push(move x) }
+    for (i, path) in swaps {
+        for k in 0..now.len() { now[k].fact.to = until(now[k].fact, i, path) }
+        for k in 0..later.len() { later[k].fact.to = until(later[k].fact, i, path) }
+    }
+    (move now, move later)
+}
+
+/// Where a fact ends if `path` is set at token `i`.
+fn until(x: Fact, i: u64, path: str) -> u64 { if x.from <= i && i < x.to && (x.path == path || x.path.starts_with("$path[")) { i } else { x.to } }
+
+/// `a[]` for each fact about `b` that holds at the end of `a.each { |b| c }`.
+fn entries_of(c: bflog.ruby.Code, n: Notes, now: [Told]) -> Vec<Told> {
+    let out: Vec<Told> = []
+    for k in 0..n.sets.len() {
+        let s: view Set = n.sets[k]
+        if s.how != How.Entry || s.pair != 0 { continue }
+        let .Some(b) = c.opened.lookup(s.from) else { continue }
+        let from = c.statement_start(s.from)
+        let (list, next) = path_at(c, from, s.from)
+        if c.word(next + 1) == "values" && c.is_dot(next + 2) { next += 2 }
+        let name = c.word(next + 1)
+        if list.len() == 0 || !c.is_dot(next) || next + 2 != s.from || !bflog.lex.one_of(["each", "each_value", "each_pair", "each_with_index"], name) || !c.always(from) { continue }
+        if name == "each_with_index" && s.nth != 0 || name != "each_with_index" && s.nth + 1 != s.count { continue }
+        let end = c.regions[b].to
+        // After a `break` the rest of the entries are not checked. After a `return` nothing here runs.
+        let ways: Vec<u64> = []
+        let stops = false
+        for j in s.at..std.num.min(end, c.t.len()) {
+            if c.t[j].kind != bflog.lex.Kind.Word || c.is_label(j) || !is_of(c, j, b) { continue }
+            if c.word(j) == "break" { stops = true }
+            if c.word(j) == "next" { ways.push(j) }
+        }
+        if stops { continue }
+        let here: Vec<Told> = []
+        for x in n.facts { if is_about(x, s, end) && !is_changed(n, k, x.from) { here.push(Told { fact: x.clone(), by: "" }) } }
+        for x in now { if is_about(x.fact, s, end) && !is_changed(n, k, x.fact.from) { here.push(Told { fact: x.fact.clone(), by: x.by.clone() }) } }
+        if here.len() == 0 { continue }
+        for x in lasting(here.view_of(), s.at, end, ways.view_of(), true) { out.push(Told { fact: Fact { path: "$list[]${x.fact.path[s.path.len()..x.fact.path.len()]}", keep: x.fact.keep, from: end, to: c.regions[c.sure_of(s.from)].to }, by: x.by.clone() }) }
+    }
+    out
+}
+
+/// Whether a `break` at token `j` leaves block `b`, and no other one inside it.
+fn is_of(c: bflog.ruby.Code, j: u64, b: u64) -> bool {
+    let r = c.place[j]
+    while r != b && r != NONE {
+        let x = c.regions[r]
+        if x.open != c.regions[b].open && (x.what == bflog.ruby.What.Do || x.what == bflog.ruby.What.Loop || c.code(x.open) == 123) { return false }
+        r = x.up
+    }
+    r == b
+}
+
+/// Whether a fact in the block that ends at `end` is about its parameter.
+fn is_about(x: Fact, s: Set, end: u64) -> bool { x.from >= s.at && x.from <= end && (x.path == s.path || x.path.starts_with("${s.path}[")) }
+
+/// Whether the parameter of set `k` is set again before token `i`.
+fn is_changed(n: Notes, k: u64, i: u64) -> bool {
+    for j in 0..n.sets.len() { if j != k && n.sets[j].at > n.sets[k].at && n.sets[j].at <= i && (n.sets[j].path == n.sets[k].path || n.sets[j].path.starts_with("${n.sets[k].path}[")) { return true } }
+    false
+}
+
+/// What the facts in `all` say once the method is done.
+fn rules_of(c: bflog.ruby.Code, m: bflog.ruby.Method, sets: [Set], all: [Told], answer: bool, block: bool) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    if !arms_leave(c, m, answer) { return out }
+    let met: Map<str, bool> = Map.new()
+    for x in lasting(all, m.from, m.to, ways_out(c, m.from, m.to, answer, block).view_of(), may_end(c, m.from, m.to, answer)) {
+        let path = origin(c, m, sets, x.fact.path, x.fact.from)
+        let key = "$path ${x.fact.keep} ${x.by}"
+        if path.len() == 0 || met.lookup(key) is .Some(_) { continue }
+        met.insert(move key, true)
+        out.push(Rule { path: move path, keep: x.fact.keep, by: "${x.by}|${m.name}|" })
+    }
+    out
+}
+
+/// What the method makes sure of, given what is known of those it calls.
+fn checks_of(p: Part, w: World, m: bflog.ruby.Method, n: Notes, answers: [Fact], block: bool) -> Checks {
+    let c: view bflog.ruby.Code = p.code
+    let (now, later) = known(p, w, m, n, answers)
+    let sets = n.sets.view_of()
+    for x in now { later.push(Told { fact: x.fact.clone(), by: x.by.clone() }) }
+    for x in n.facts { now.push(Told { fact: x.clone(), by: "" }) }
+    let out = Checks { after: rules_of(c, m, sets, now.view_of(), false, block), answered: rules_of(c, m, sets, later.view_of(), true, block), yes: [], no: [] }
+    if !block && m.names.len() == 0 { out.yes = given_back(c, w, m, sets, now.view_of(), true); out.no = given_back(c, w, m, sets, now.view_of(), false) }
+    out
+}
+
+/// What holds of `params` if the method gives back something true, or if not.
+fn given_back(c: bflog.ruby.Code, w: World, m: bflog.ruby.Method, sets: [Set], now: [Told], truth: bool) -> Vec<(str, u64)> {
+    let to = std.num.min(m.to, c.t.len())
+    let none: Map<str, u64> = Map.new()
+    let ends: Vec<(u64, u64, u64)> = []
+    for j in m.from..to { if c.t[j].kind == bflog.lex.Kind.Word && c.word(j) == "return" { ends.push((j, j + 1, c.statement_end(j + 1, c.regions[c.place[j]].to))) } }
+    let all = c.statements(m.from, to)
+    if all.len() == 0 { return [] }
+    let (s, end, last) = all[all.len() - 1]
+    // What a `rescue` gives back is not read.
+    for j in m.from..std.num.min(m.to + 1, c.t.len()) { if c.t[j].kind == bflog.lex.Kind.Catch { return [] } }
+    if last != end && !truth { return [] }
+    if c.word(s) != "return" { ends.push((s, s, end)) }
+    let origins: Vec<str> = []
+    for x in now { origins.push(origin(c, m, sets, x.fact.path, x.fact.from)) }
+    // What holds at all ways so far.
+    let common: Vec<(str, u64)> = []
+    let first_way = true
+    for (at, a, b) in ends {
+        let word = if a + 1 == b { c.word(a) } else { "" }
+        let fixed = a >= b || bflog.lex.one_of(["nil", "false", "true"], word)
+        if fixed && truth != (word == "true") { continue }
+        let here: Vec<(str, u64)> = []
+        for k in 0..now.len { if now[k].fact.from <= at && at < now[k].fact.to && origins[k].len() > 0 { here.push((origins[k].clone(), now[k].fact.keep)) } }
+        if !fixed && c.opened.lookup(a) is .None { for (path, keep) in learn(c, none, a, b, truth) {
+            for (q, k) in said(w, m, sets, path, keep) { here.push((q.clone(), k)) }
+            let first = origin(c, m, sets, path, at)
+            if first.len() > 0 { here.push((move first, keep)) }
+        } }
+        common = if first_way { in_all([move here]) } else { in_all([move common, move here]) }
+        first_way = false
+        if common.len() == 0 { return [] }
+    }
+    common
+}
+
+/// Notes that the code at token `i` fails for some types of `v`.
+fn flag(p: Part, f: Frame, mut o: Out, i: u64, what: str, path: str, v: Value, bad: u64, inside: bool) {
+    if bad == 0 || o.seen.lookup(i) is .Some(_) { return }
+    o.seen.insert(i, true)
+    if p.code.is_rescued(i) { return }
+    // What follows only runs if this worked.
+    if path.len() > 0 { hold(p, f, mut o, i, path, ANY & ~bad) }
+    o.risks.push(Risk { path: p.path.clone(), line: p.code.t[i].line, what: what.clone(), why: listed(bad), from: v.from.clone(), likely: bad & MISSING != 0 && !v.entry && !inside })
+}
+
+/// Passes the arguments in `from..to` on to the method.
+fn pass(p: Part, w: World, f: Frame, mut o: Out, on: str, n: u64, from: u64, to: u64) {
+    if from >= to || o.passed.lookup(n) is .Some(_) || p.code.is_rescued(n) { return }
+    o.passed.insert(n, true)
+    let c: view bflog.ruby.Code = p.code
+    let name = c.word(n)
+    let class = c.methods[f.method].class.clone()
+    let line = "${p.path}:${c.t[n].line}"
+    let options = Value {}
+    let nth: u64 = 0
+    let s = from
+    for e in bflog.calls.cuts(c.t.view_of(), c.mate.view_of(), from, to) {
+        if s >= e { continue }
+        let label = c.is_label(s)
+        let key = if label { c.word(s) } else { "" }
+        // `a:` is short for `a: a`.
+        let v = if label { evaluate(p, w, f, mut o, if s + 2 == e { s } else { s + 2 }, e) } else { evaluate(p, w, f, mut o, s, e) }
+        if label && s + 2 == e { v = named_value(p, w, f, mut o, s) }
+        s = e + 1
+        if v.from.len() == 0 { v.from = line.clone() }
+        if label {
+            if !is_plain(v) { options.keys.push((":$key", v.types)); options.from = v.from.clone(); o.flows.push(Flow { class: class.clone(), on: on.clone(), name: name.clone(), nth: NONE, key: move key, value: move v }) }
+            continue
+        }
+        if !is_plain(v) { o.flows.push(Flow { class: class.clone(), on: on.clone(), name: name.clone(), nth, key: "", value: move v }) }
+        nth += 1
+    }
+    if options.keys.len() > 0 { o.flows.push(Flow { class: move class, on: on.clone(), name: move name, nth, key: "", value: move options }) }
+}
+
+/// The value of the name at token `i`, if it is a variable: a local one, a parameter, `@a` or `params`.
+fn named_value(p: Part, w: World, f: Frame, mut o: Out, i: u64) -> Value { let v = variable(p, w, f, mut o, i) ?? Value {}; v }
+
+fn variable(p: Part, w: World, f: Frame, mut o: Out, i: u64) -> Option<Value> {
+    let c: view bflog.ruby.Code = p.code
+    let name = c.word(i)
+    let m: view bflog.ruby.Method = c.methods[f.method]
+    let base = Value {}
+    let known = name.starts_with("@")
+    if known { if w.values.lookup("${m.class}$name") is .Some(v) { base = copy(v) } }
+    for x in m.names { if x.name == name { known = true; if w.values.lookup("${f.file}:${f.method}:$name") is .Some(v) { base = copy(v) } } }
+    if !known { known = for s in p.notes[f.method].sets { if s.path == name && s.at <= i { break true } } else { false } }
+    if !known && name == "params" && w.methods.lookup("${m.class}|params") is .None {
+        // Elsewhere it is what an `attr_reader` gives.
+        if w.web.lookup(m.class) is .Some(_) { base = Value { rest: ANY }; known = true } else if w.values.lookup("${m.class}@params") is .Some(v) { base = copy(v); known = true }
+    }
+    if !known { return .None }
+    let v = read(p, w, f, mut o, name, i, base)
+    v.types = narrow(p, f, o, name, i, v.types)
+    .Some(move v)
+}
+
+fn letters(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { let b = s.byte(i); if b != '?' && b != '@' && b != '_' { out.push_byte(b) } }
+    std.text.lower(out.to_str() catch { _ => "" })
+}
+
+/// Whether a variable of this name may hold a `class`: `@book` or `new_book` a `Book`, `proxy` an `HttpProxy`.
+fn is_called(class: str, variable: str) -> bool {
+    let name = letters(variable)
+    for p in class.split("::") { let part = letters(p); if part.len() > 2 && name.len() > 2 && (part.ends_with(name) || name.ends_with(part)) { return true } }
+    false
+}
+
+/// The methods that `name` on `on` may be: those of the class, or the only one with this name.
+fn targets(w: World, class: str, on: str, name: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if on == "" { if w.methods.lookup("$class|${if name == "new" { "initialize" } else { name.clone() }}") is .Some(list) { for x in list { out.push(x) }; return out } }
+    let known = on != "" && on.byte(0) != '?'
+    if known {
+        let real = if name == "new" { "initialize" } else if name.starts_with("perform_") { "perform" } else { name.clone() }
+        // `B::C` in a module may be `A::B::C`.
+        if w.methods.lookup("::$on|$real") is .Some(list) { for x in list { out.push(x) } }
+        // Else a module that our class has may have it.
+        if out.len() > 0 || w.methods.lookup("::$on") is .None { return out }
+    }
+    if bflog.lex.one_of(COMMON, name) || holders(w, name) != ANY { return out }
+    if w.methods.lookup("?|$name") is .Some(list) {
+        // `b=` is too common a name to go by it alone.
+        for x in list { if (list.len() == 1 && (known || !name.ends_with("=") || is_called(w.classes[x.0][x.1], on))) || (!known && on.len() > 1 && is_called(w.classes[x.0][x.1], on)) { out.push(x) } }
+    }
+    out
+}
+
+/// Whether the block in `from..to` checks what its values are, as in `a.select { |b| b.is_a?(Hash) }`.
+fn checks(c: bflog.ruby.Code, from: u64, to: u64) -> bool {
+    for i in from..to { if bflog.lex.one_of(["is_a?", "kind_of?", "respond_to?"], c.word(i)) { return true } }
+    false
+}
+
+/// The object with the keys in `from..to`.
+fn pairs(p: Part, w: World, f: Frame, mut o: Out, from: u64, to: u64) -> Value {
+    let c: view bflog.ruby.Code = p.code
+    let v = Value {}
+    let s = from
+    for e in bflog.calls.cuts(c.t.view_of(), c.mate.view_of(), from, to) {
+        if c.is_label(s) {
+            let one = if s + 2 == e { named_value(p, w, f, mut o, s) } else { evaluate(p, w, f, mut o, s + 2, e) }
+            v.keys.push((":${c.word(s)}", one.types))
+            if v.from.len() == 0 { v.from = one.from.clone() }
+        }
+        s = e + 1
+    }
+    v
+}
+
+/// The value that starts at token `i`, with all that is called on it.
+fn chain(p: Part, w: World, f: Frame, mut o: Out, i: u64) -> Step {
+    let c: view bflog.ruby.Code = p.code
+    let count = c.t.len()
+    let v = Value {}
+    let path = ""
+    let on = "?"
+    let named = ""
+    // What `a.values` are the entries of.
+    let among = ""
+    let j = i + 1
+    let x = c.t[i]
+    let word = c.word(i)
+    if x.code == 40 && c.mate[i] != NONE { v = evaluate(p, w, f, mut o, i + 1, c.mate[i]); j = c.mate[i] + 1 }
+    else if x.code == 91 && c.mate[i] != NONE {
+        let s = i + 1
+        for e in bflog.calls.cuts(c.t.view_of(), c.mate.view_of(), s, c.mate[i]) { let one = evaluate(p, w, f, mut o, s, e); v.rest |= one.types; if v.from.len() == 0 { v.from = one.from.clone() }; s = e + 1 }
+        j = c.mate[i] + 1
+    }
+    else if x.code == 123 && c.mate[i] != NONE {
+        let one = pairs(p, w, f, mut o, i + 1, c.mate[i])
+        for (_, types) in one.keys { if types != 0 { v = copy(one) } }
+        j = c.mate[i] + 1
+    }
+    else if x.kind == bflog.lex.Kind.Text { let k = i; while c.mate[k] != NONE && c.mate[k] > k { k = c.mate[k] }; j = k + 1 }
+    else if x.kind == bflog.lex.Kind.Number { }
+    else if word.starts_with("@") || c.is_name(i) {
+        if bflog.lex.is_upper(c.src.byte(x.start)) {
+            while c.code(j) == 0x3A3A && c.is_name(j + 1) && bflog.lex.is_upper(c.src.byte(c.t[j + 1].start)) { j += 2 }
+            on = c.src[x.start..c.t[j - 1].end].clone()
+            if c.code(j) == 40 && c.t[j].start == c.t[j - 1].end && c.mate[j] != NONE {
+                let one = evaluate(p, w, f, mut o, j + 1, c.mate[j])
+                if on == "Array" && !is_plain(one) { v = Value { types: LIST, rest: if one.types & (LIST | OBJECT) != 0 { ANY } else { one.types }, from: one.from.clone() } }
+                let (given, next) = path_at(c, j + 1, c.mate[j])
+                if bflog.lex.one_of(FUNCTIONS, on) && w.methods.lookup("?|$on") is .None { flag(p, f, mut o, i, "$on(${c.src[c.t[j + 1].start..c.t[c.mate[j]].start]})", if next == c.mate[j] { given } else { "" }, one, one.types & ~TEXT, false) }
+                j = c.mate[j] + 1
+                on = "?"
+            }
+        } else if word == "self" { on = "" }
+        else if word == "request" && c.is_dot(j) && bflog.lex.one_of(REQUEST, c.word(j + 1)) {
+            v = Value { rest: if c.word(j + 1).ends_with("params") || c.word(j + 1).ends_with("parameters") { ANY } else { MISSING | TEXT } }
+            path = "request.${c.word(j + 1)}"
+            j += 2
+        }
+        else if word == "request" && c.is_dot(j) && bflog.lex.one_of(HEADER, c.word(j + 1)) {
+            path = "request.${c.word(j + 1)}"
+            v = Value { types: narrow(p, f, o, path, j, MISSING | TEXT) }
+            j += 2
+        }
+        else if variable(p, w, f, mut o, i) is .Some(known) { v = move known; path = move word }
+        else if word == "cookies" && c.code(j) != 40 { v = Value { rest: MISSING | TEXT }; path = move word }
+        else { let s = own_call(p, w, f, mut o, i); v = copy(s.value); j = s.next; path = s.path.clone() }
+    }
+    else { return Step { value: move v, next: i + 1, path: "" } }
+    if on == "?" && j == i + 1 { named = c.word(i) }
+    while j < count {
+        let d = c.code(j)
+        if d == 91 && c.t[j].start == c.t[j - 1].end && c.mate[j] != NONE {
+            let m = c.mate[j]
+            let key = key_of(c, j + 1, m)
+            let whole = key.len() == 0
+            let named = !whole && key.byte(0) == ':'
+            let text = c.t[j + 1].kind == bflog.lex.Kind.Text && c.src.byte(c.t[j + 1].start) != ':'
+            let here = if path.len() == 0 { "" } else if whole { "$path[]" } else { "$path[$key]" }
+            let good = if named { if text { OBJECT | TEXT } else { OBJECT } } else { ANY & ~MISSING & ~FLAG }
+            flag(p, f, mut o, j, if here.len() > 0 { here } else { "[$key]" }, path, v, v.types & ~good, false)
+            let types = value_at(v, path, key)
+            // Part of a text or a list.
+            if whole && c.top(j + 1, m, [0x2E2E, 0x2E2E2E, 44], "").len() > 0 { types = 0 }
+            let next = part(types, !named && v.types != 0, v.from)
+            path = if whole { "" } else { move here }
+            if path.len() > 0 { next = read(p, w, f, mut o, path, j, next); next.types = narrow(p, f, o, path, j, next.types) }
+            v = move next
+            j = m + 1
+            on = "?"
+            continue
+        }
+        if (d == 46 || d == bflog.lex.SAFE_DOT) && j + 1 < count && (c.is_name(j + 1) || c.t[j + 1].code == 40) {
+            let n = j + 1
+            if c.code(n) == 40 { j = std.num.max(c.past(n), n + 1); v = Value {}; path = ""; continue }
+            let name = c.word(n)
+            if on == "" { let s = own_call(p, w, f, mut o, n); v = copy(s.value); j = s.next; path = s.path.clone(); on = "?"; continue }
+            let safe = d == bflog.lex.SAFE_DOT
+            let absent = safe && v.types & MISSING != 0
+            if safe { v.types &= ~MISSING }
+            // `a.b = c` calls the method `b=`.
+            if c.code(n + 1) == 61 && c.t[n + 1].end < c.t[std.num.min(n + 2, count - 1)].start {
+                let given = evaluate(p, w, f, mut o, n + 2, c.statement_end(n + 2, c.regions[c.place[n]].to))
+                if !is_plain(given) {
+                    if given.from.len() == 0 { given.from = "${p.path}:${c.t[n].line}" }
+                    o.flows.push(Flow { class: c.methods[f.method].class.clone(), on: if on == "?" { "?$named" } else { on.clone() }, name: "$name=", nth: 0, key: "", value: move given })
+                }
+                break
+            }
+            let (from, to, next) = arguments(c, n)
+            if name == "dig" && from < to { let s = dig(p, w, f, mut o, v, path, n, from, to); v = copy(s.value); path = s.path.clone(); j = next; continue }
+            let good = holders(w, name)
+            if name == "count" && from < to { good |= TEXT }
+            // `a.slice(:b)` is for an object, and `a.slice(0, 2)` is not.
+            if (name == "slice" || name == "slice!" || name == "fetch" || name == "extract!") && from < to {
+                if c.t[from].kind == bflog.lex.Kind.Text && c.src.byte(c.t[from].start) == ':' { good = OBJECT }
+                if c.t[from].kind == bflog.lex.Kind.Number { good &= ~OBJECT }
+            }
+            flag(p, f, mut o, n, "$path.$name", path, v, v.types & ~good, false)
+            if on != "?" { wants(p, w, f, mut o, "$on.$name", n, from, to) }
+            each_of(p, w, f, mut o, v, path, name, n, from, to)
+            let whose = if on == "?" { "?$named" } else { on.clone() }
+            pass(p, w, f, mut o, whose, n, from, to)
+            needs_of(p, w, f, mut o, whose, n, from, to)
+            named = name.clone()
+            let list = if path.len() > 0 { path.clone() } else { among.clone() }
+            among = if name == "values" && next == n + 1 { path.clone() } else { "" }
+            let result = result_of(p, w, f, mut o, v, path, name, from, to)
+            if absent && (result.types != 0 || bflog.lex.one_of(INTO_TEXT, name)) { result.types |= MISSING }
+            let end = next
+            // The block gets the entries.
+            if next < count && (c.t[next].kind == bflog.lex.Kind.Do || c.code(next) == 123) && !(c.t[next].first) { o.blocks.insert(next, (copy(v), name.clone(), move list)); next = c.past(next) }
+            if next > end && checks(c, end, next) { result = Value {} }
+            let entry = bflog.lex.one_of(ENTRY, name) && from == to && path.len() > 0
+            if entry { result.types &= MISSING | narrow(p, f, o, "$path[]", next, ANY) }
+            v = move result
+            path = if entry && next == n + 1 && (name == "first" || name == "last") { "$path.$name" } else { "" }
+            v.types = narrow(p, f, o, path, n, v.types)
+            on = "?"
+            j = next
+            continue
+        }
+        break
+    }
+    // `a - b`, `a > b`
+    if v.types != 0 && j + 1 < count && !c.t[j].first && c.t[j].start > c.t[j - 1].end && c.t[j + 1].start > c.t[j].end {
+        let d = c.code(j)
+        let good = if d == 45 { NUMBER | LIST } else if d == 43 { NUMBER | LIST | TEXT } else if d == 42 { NUMBER | TEXT | LIST } else if d == 47 { NUMBER } else if d == 60 || d == 62 || d == 0x3C3D || d == 0x3E3D { NUMBER | TEXT | OBJECT } else { ANY }
+        flag(p, f, mut o, j, "${if path.len() > 0 { path.clone() } else { "it" }} ${c.word(j)}", path, v, v.types & ~good, false)
+    }
+    Step { value: move v, next: j, path: move path }
+}
+
+/// The call on self of the method named at token `n`.
+fn own_call(p: Part, w: World, f: Frame, mut o: Out, n: u64) -> Step {
+    let c: view bflog.ruby.Code = p.code
+    let name = c.word(n)
+    let (from, to, next) = arguments(c, n)
+    pass(p, w, f, mut o, "", n, from, to)
+    needs_of(p, w, f, mut o, "", n, from, to)
+    if next < c.t.len() && !c.t[next].first && (c.t[next].kind == bflog.lex.Kind.Do || (c.code(next) == 123 && c.mate[next] != NONE)) { next = c.past(next) }
+    let class = c.methods[f.method].class.clone()
+    let v = Value {}
+    let found = targets(w, class, "", name)
+    for (g, m) in found { if w.values.lookup("$g:$m") is .Some(x) { v = either(v, x) } }
+    // A module may get it from any class that includes the module.
+    if found.len() == 0 && from == to && c.methods[f.method].shared { if w.values.lookup("*|$name") is .Some(x) { v = copy(x) } }
+    // `attr_reader :a`
+    if found.len() == 0 { if w.values.lookup("$class@$name") is .Some(x) { v = copy(x) } }
+    let path = if from == to { move name } else { "" }
+    v.types = narrow(p, f, o, path, n, v.types)
+    Step { value: move v, next, path: move path }
+}
+
+/// `a.dig(:b, :c)`: all but the last have to be objects, or missing.
+fn dig(p: Part, w: World, f: Frame, mut o: Out, v: Value, path: str, n: u64, from: u64, to: u64) -> Step {
+    let c: view bflog.ruby.Code = p.code
+    let what = "$path.dig(${c.src[c.t[from].start..c.t[to].start].trim()})"
+    flag(p, f, mut o, n, what, path, v, v.types & ~OBJECT, false)
+    let here = path.clone()
+    let now = copy(v)
+    let s = from
+    let list = bflog.calls.cuts(c.t.view_of(), c.mate.view_of(), from, to)
+    for k in 0..list.len() {
+        let key = key_of(c, s, list[k])
+        s = list[k] + 1
+        let types = value_at(now, here, key)
+        now = part(types, false, v.from)
+        here = if here.len() == 0 || key.len() == 0 { "" } else { "$here[$key]" }
+        if here.len() > 0 { now = read(p, w, f, mut o, here, n, now); now.types = narrow(p, f, o, here, n, now.types) }
+        if k + 1 < list.len() { flag(p, f, mut o, n, what, here, now, now.types & ~(OBJECT | MISSING), true) }
+    }
+    Step { value: move now, next: to, path: move here }
+}
+
+/// Functions that need text: `Regexp.escape(a)`.
+fn wants(p: Part, w: World, f: Frame, mut o: Out, name: str, n: u64, from: u64, to: u64) {
+    if from >= to { return }
+    let c: view bflog.ruby.Code = p.code
+    let constant = name[0..name.find(".") ?? 0]
+    let pattern = name.ends_with(".match") && std.text.lower(constant) != constant && !(for k in 0..constant.len() { if constant.byte(k) >= 'a' && constant.byte(k) <= 'z' { break true } } else { false })
+    if !pattern && !bflog.lex.one_of(WANT_TEXT, name) { return }
+    let s = from
+    for e in bflog.calls.cuts(c.t.view_of(), c.mate.view_of(), from, to) {
+        let v = evaluate(p, w, f, mut o, s, e)
+        if s < e {
+            let (path, next) = path_at(c, s, e)
+            flag(p, f, mut o, n, "$name(${c.src[c.t[s].start..c.t[e - 1].end]})", if next == e { path } else { "" }, v, v.types & ~(if pattern || name == "JWT.decode" { TEXT | MISSING } else if name == "File.join" { TEXT | LIST } else { TEXT }), false)
+        }
+        s = e + 1
+        if name != "File.join" { break }
+    }
+}
+
+/// `a.map(&:b)`: each entry has to have `b`.
+fn each_of(p: Part, w: World, f: Frame, mut o: Out, v: Value, path: str, name: str, n: u64, from: u64, to: u64) {
+    let c: view bflog.ruby.Code = p.code
+    if to != from + 2 || c.code(from) != 38 || c.t[from + 1].kind != bflog.lex.Kind.Text || !(bflog.lex.one_of(EACH, name) || name == "transform_values") { return }
+    let what = bflog.calls.named(c.src, c.t.view_of(), from + 1)
+    let types = v.rest
+    for (_, t) in v.keys { types |= t }
+    if path.len() > 0 { types = narrow(p, f, o, "$path[]", n, types) }
+    flag(p, f, mut o, from + 1, "$path.$name(&:$what)", "", v, types & ~holders(w, what), true)
+}
+
+/// What the method `name` gives back.
+fn result_of(p: Part, w: World, f: Frame, mut o: Out, v: Value, path: str, name: str, from: u64, to: u64) -> Value {
+    let c: view bflog.ruby.Code = p.code
+    if v.types == 0 && v.rest == 0 && v.keys.len() == 0 { return Value {} }
+    if name == "presence" || name == "itself" || name == "freeze" { return with_types(v, if v.types == 0 { 0u64 } else { v.types | MISSING }) }
+    if name == "permit" { return permitted(c, v, from, to) }
+    if name == "require" || name == "fetch" || name == "delete" {
+        let comma = bflog.calls.cuts(c.t.view_of(), c.mate.view_of(), from, to)
+        let types = value_at(v, path, key_of(c, from, comma[0]))
+        return part(if name == "delete" { types } else { types & ~MISSING }, false, v.from)
+    }
+    if name.contains("merge") && from < to {
+        let more = if c.is_label(from) { pairs(p, w, f, mut o, from, to) } else { evaluate(p, w, f, mut o, from, to) }
+        // The first of two keys counts.
+        for (k, t) in v.keys { more.keys.push((k.clone(), t)) }
+        more.types = v.types & OBJECT
+        more.rest |= v.rest
+        if v.from.len() > 0 { more.from = v.from.clone() }
+        return more
+    }
+    if bflog.lex.one_of(SAME, name) {
+        let out = with_types(v, v.types & holders(w, name))
+        if name.starts_with("compact") {
+            out.rest &= ~MISSING
+            for i in 0..out.keys.len() { out.keys[i].1 &= ~MISSING }
+        }
+        return out
+    }
+    if name == "values" || name == "to_a" { return Value { rest: v.rest, from: v.from.clone() } }
+    if bflog.lex.one_of(ENTRY, name) && v.rest != 0 && from == to { return part(v.rest | MISSING, true, v.from) }
+    Value {}
+}
+
+/// The `[` of `name = [`: the last one before token `i`, which is that name, or for a constant any.
+fn list_at(c: bflog.ruby.Code, i: u64) -> u64 {
+    let out = NONE
+    let to = if bflog.lex.is_upper(c.src.byte(c.t[i].start)) { c.t.len() - 2 } else { i }
+    for j in 0..to { if c.code(j + 1) == 61 && c.code(j + 2) == 91 && c.mate[j + 2] != NONE && c.word(j) == c.word(i) { out = j + 2 } }
+    out
+}
+
+/// `permit(:a, b: [])` lets only plain values through for `a`.
+fn permitted(c: bflog.ruby.Code, v: Value, from: u64, to: u64) -> Value {
+    let out = Value { from: v.from.clone() }
+    let s = from
+    for e in bflog.calls.cuts(c.t.view_of(), c.mate.view_of(), from, to) {
+        let a = s
+        s = e + 1
+        if a >= e { continue }
+        // `*list` allows what the list has. One from elsewhere may name any key.
+        if c.code(a) == 42 && e == a + 2 {
+            let at = list_at(c, a + 1)
+            if at != NONE { let inner = permitted(c, v, at + 1, c.mate[at]); for (k, t) in inner.keys { out.keys.push((k.clone(), t)) } }
+        }
+        if !c.is_label(a) && c.t[a].kind != bflog.lex.Kind.Text && c.code(a) != 123 { out.rest = v.rest; continue }
+        if c.code(a) == 123 { let inner = permitted(c, v, a + 1, c.mate[a]); for (k, t) in inner.keys { out.keys.push((k.clone(), t)) }; continue }
+        let label = c.is_label(a)
+        let name = if label { c.word(a) } else { bflog.calls.named(c.src, c.t.view_of(), a) }
+        let types = if !label { MISSING | TEXT | NUMBER | FLAG } else if c.code(a + 2) == 91 && c.mate[a + 2] == a + 3 { MISSING | LIST } else if c.code(a + 2) == 123 && c.mate[a + 2] == a + 3 { MISSING | OBJECT } else { MISSING | LIST | OBJECT }
+        out.keys.push((":$name", types & at_key(v, ":$name")))
+    }
+    out
+}
+
+/// The methods of its class here that call method `m`.
+fn callers(c: bflog.ruby.Code, m: bflog.ruby.Method) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in c.methods {
+        if x.class != m.class { continue }
+        for i in x.from..std.num.min(x.to, c.t.len()) { if c.word(i) == m.name && !c.is_label(i) && !(i > 0 && c.is_dot(i - 1)) { out.push(x.name.clone()); break } }
+    }
+    out
+}
+
+/// Whether the check runs before method `m`, and before all of the excepted methods that call `m`.
+fn holds_in(h: Held, m: bflog.ruby.Method, by: [str]) -> bool {
+    if h.by.contains("|${m.name}|") || bflog.lex.one_of(h.except, m.name) || (h.only.len() > 0 && !bflog.lex.one_of(h.only, m.name)) { return false }
+    for x in by { if bflog.lex.one_of(h.except, x) { return false } }
+    true
+}
+
+/// Reads one method: what may fail, what it passes on, what it returns, and what it keeps in `@a`.
+fn follow(p: Part, w: World, file: u64, method: u64) -> Out {
+    let c: view bflog.ruby.Code = p.code
+    let m: view bflog.ruby.Method = c.methods[method]
+    let checked: Vec<(str, u64)> = []
+    if w.guards.lookup(m.class) is .Some(list) { let by = callers(c, m); for h in list { if holds_in(h, m, by.view_of()) { checked.push((h.path.clone(), h.keep)) } } }
+    let f = Frame { file, method, checked: move checked }
+    let o = Out { id: "$file:$method", name: if m.names.len() == 0 { m.name.clone() } else { "" }, risks: [], flows: [], given: [], blocks: Map.new(), seen: Map.new(), passed: Map.new(), memo: Map.new(), failed: [], proved: [] }
+    let to = std.num.min(m.to, c.t.len())
+    for i in m.from..to {
+        let x = c.t[i]
+        if i > m.from && (c.is_dot(i - 1) || c.code(i - 1) == 0x3A3A) && !(c.t[i].first && !c.is_dot(i - 1)) { continue }
+        let starts = x.code == 40 || x.code == 91 || c.word(i).starts_with("@") || (c.is_name(i) && !c.is_label(i))
+        if !starts || (x.code == 91 && i > 0 && c.t[i - 1].end == x.start && (c.is_name(i - 1) || c.code(i - 1) == 93 || c.code(i - 1) == 41)) || (x.code == 40 && c.is_name(i - 1) && c.t[i - 1].end == x.start) { continue }
+        if x.kind == bflog.lex.Kind.Word && bflog.lex.one_of(["return", "raise", "then", "in", "next", "break", "yield", "not", "super"], c.word(i)) { continue }
+        chain(p, w, f, mut o, i)
+    }
+    let sets: view Vec<Set> = p.notes[method].sets
+    for n in 0..sets.len() { if sets[n].path.starts_with("@") && !sets[n].path.contains("[") { let v = worth(p, w, f, mut o, n); if !is_plain(v) { o.given.push(("${m.class}${sets[n].path}", move v)) } } }
+    let result = last_value(p, w, f, mut o, m.from, to)
+    for i in m.from..to { if c.word(i) == "return" && c.t[i].kind == bflog.lex.Kind.Word { let v = evaluate(p, w, f, mut o, i + 1, c.statement_end(i + 1, c.regions[c.place[i]].to)); result = either(result, v) } }
+    if !is_plain(result) { o.given.push(("$file:$method", move result)) }
+    o
+}
+
+/// Every end of a name: `A::B::C`, `B::C`, `C`.
+fn ends(name: str) -> Vec<str> {
+    let out: Vec<str> = [name.clone()]
+    let i: u64 = 0
+    while i + 1 < name.len() { if name.byte(i) == ':' && name.byte(i + 1) == ':' { out.push(name[i + 2..name.len()].clone()); i += 1 }; i += 1 }
+    out
+}
+
+fn put(mut m: Map<str, Vec<(u64, u64)>>, move key: str, value: (u64, u64)) { let list: Vec<(u64, u64)> = m.remove(key) ?? []; list.push(value); m.insert(move key, move list) }
+
+fn know(mut parts: Vec<Part>) -> World needs { std.tasks.Tasks } {
+    let w = nothing()
+    for g in 0..parts.len() {
+        let owners: Vec<str> = []
+        for x in parts[g].code.methods { owners.push(x.class.clone()) }
+        w.classes.push(move owners)
+        for m in 0..parts[g].code.methods.len() {
+            let x: view bflog.ruby.Method = parts[g].code.methods[m]
+            put(mut w.methods, "${x.class}|${x.name}", (g, m))
+            if x.own { w.own.insert("$g:$m", true) }
+            let set: Vec<str> = []
+            for s in parts[g].notes[m].sets { if (s.path == "params" || s.path.starts_with("params[")) && s.how != How.Default { set.push(s.path.clone()) } }
+            if set.len() > 0 { w.swaps.insert("$g:$m", move set); w.swapped.insert(x.name.clone(), true) }
+            let nth: u64 = 0
+            for q in x.names { w.names.insert("$g:$m:${q.name}", if q.keyword { NONE } else { nth }); if !q.keyword { nth += 1 } }
+            // The others of this name cannot be the one that gets a value.
+            if x.names.len() > 0 { put(mut w.methods, "?|${x.name}", (g, m)) }
+            for e in ends(x.class) { put(mut w.methods, "::$e", (g, m)); put(mut w.methods, "::$e|${x.name}", (g, m)) }
+        }
+        for (name, types) in parts[g].core { let known = w.core.lookup(name) ?? 0; w.core.insert(name.clone(), known | types) }
+    }
+    let families = above(parts.view_of())
+    for p in parts { for m in p.code.methods { if w.lines.lookup(m.class) is .None { w.lines.insert(m.class.clone(), lineage(families, m.class)) } } }
+    let names: Map<str, Vec<str>> = Map.new()
+    for p in parts { for m in p.code.methods {
+        if w.lines.lookup(m.class) is .Some(line) { for x in line { if x != m.class { w.replaced.insert("$x|${m.name}", true) } } }
+        let list: Vec<str> = names.remove(m.class) ?? []
+        list.push(m.name.clone())
+        names.insert(m.class.clone(), move list)
+    } }
+    // A class may get another one of that name from a module: that comes before its parent.
+    for p in parts { for k in p.code.classes {
+        if w.lines.lookup(k.name) is .None { w.lines.insert(k.name.clone(), lineage(families, k.name)) }
+        if k.mixins.len() == 0 { continue }
+        let .Some(line) = w.lines.lookup(k.name) else { continue }
+        let first: Map<str, u64> = Map.new()
+        for i in 0..line.len() {
+            let .Some(list) = names.lookup(line[i]) else { continue }
+            for n in list {
+                if first.lookup(n) is .Some(at) { if at < i { for j in at + 1..line.len() { w.replaced.insert("${line[j]}|$n", true) } } } else { first.insert(n.clone(), i) }
+            }
+        }
+    } }
+    mark(mut parts, w)
+    settle(parts.view_of(), mut w)
+    for p in parts { for c in p.web { w.web.insert(c.clone(), true) } }
+    let seen: Map<str, bool> = Map.new()
+    for p in parts { for m in p.code.methods {
+        let class = m.class.clone()
+        if seen.lookup(class) is .Some(_) { continue }
+        seen.insert(class.clone(), true)
+        let line: Vec<str> = []
+        if w.lines.lookup(class) is .Some(list) { for x in list { line.push(x.clone()) } }
+        if class.len() == 0 || families.modules.lookup(class) is .Some(_) || (for x in line { if is_web(x) { break true } } else { false }) { w.web.insert(class.clone(), true) }
+        let held = held_in(parts.view_of(), w, line.view_of())
+        if held.len() > 0 { w.guards.insert(move class, move held) }
+    } }
+    w
+}
+
+/// How many methods a check may be away from the one that needs it.
+const DEPTH: u64 = 4
+
+/// Whether a method always raises, or always answers the request or raises, or may come back.
+fn leaving(c: bflog.ruby.Code, m: bflog.ruby.Method) -> u64 {
+    if m.to < c.t.len() && (c.t[m.to].kind == bflog.lex.Kind.Catch || c.t[m.to].kind == bflog.lex.Kind.Try) { return bflog.ruby.RETURNS }
+    if may_end(c, m.from, m.to, true) || ways_out(c, m.from, m.to, true, false).len() > 0 { return bflog.ruby.RETURNS }
+    if !may_end(c, m.from, m.to, false) && ways_out(c, m.from, m.to, false, false).len() == 0 { bflog.ruby.RAISES } else { bflog.ruby.ANSWERS }
+}
+
+/// Finds the methods that never come back, and those that only sound like it, and reads again the files of the classes that have one.
+fn mark(mut parts: Vec<Part>, w: World) needs { std.tasks.Tasks } {
+    // Changes with what `gone` of a file holds.
+    let sums: Vec<u64> = []
+    for _ in 0..parts.len() { sums.push(0) }
+    for _ in 0..DEPTH {
+        let by_class: Map<str, Vec<(str, str, u64)>> = Map.new()
+        // What all methods of a name do, for one that has another in its place somewhere.
+        let all: Map<str, u64> = Map.new()
+        for g in 0..parts.len() {
+            for m in 0..parts[g].code.methods.len() {
+                let x: view bflog.ruby.Method = parts[g].code.methods[m]
+                let how = leaving(parts[g].code, x)
+                let known = all.lookup(x.name) ?? 0
+                all.insert(x.name.clone(), known | how)
+                if how == bflog.ruby.RETURNS && !bflog.ruby.says_answer(x.name) { continue }
+                let list: Vec<(str, str, u64)> = by_class.remove(x.class) ?? []
+                list.push((x.name.clone(), "$g:$m", how))
+                by_class.insert(x.class.clone(), move list)
+            }
+        }
+        let more = false
+        for g in 0..parts.len() {
+            let sum: u64 = 0
+            let gone: Map<str, u64> = Map.new()
+            for k in parts[g].code.classes {
+                let .Some(line) = w.lines.lookup(k.name) else { continue }
+                for a in line { if by_class.lookup(a) is .Some(list) { for (name, key, how) in list {
+                    let any = if w.replaced.lookup("${k.name}|$name") is .Some(_) { all.lookup(name) ?? how } else { how }
+                    let now = if any & bflog.ruby.RETURNS != 0 { bflog.ruby.RETURNS } else if any & bflog.ruby.ANSWERS != 0 { bflog.ruby.ANSWERS } else { bflog.ruby.RAISES }
+                    if now == bflog.ruby.RETURNS && !bflog.ruby.says_answer(name) { continue }
+                    if nearest(w, k.name, name, false) is .Some(first) { if first == key { gone.insert("${k.name}|$name", now); sum += 8 + now } }
+                } } }
+            }
+            if sum != sums[g] { more = true }
+            sums[g] = sum
+            parts[g].code.gone = move gone
+        }
+        if !more { break }
+    }
+    let changed: Vec<u64> = []
+    for g in 0..parts.len() { if parts[g].code.gone.len() > 0 { changed.push(g) } }
+    let found = std.tasks.par_map_dynamic(changed.view_of(), 8, { g => noted_all(parts[g]) })
+    let k: u64 = 0
+    for (list, blocks) in move found {
+        let g = changed[k]
+        k += 1
+        parts[g].notes = []
+        parts[g].answers = []
+        for (n, facts) in move list { parts[g].notes.push(move n); parts[g].answers.push(move facts) }
+        let b: u64 = 0
+        for (n, facts) in move blocks { parts[g].blocks[b].notes = move n; parts[g].blocks[b].answers = move facts; b += 1 }
+    }
+}
+
+/// `noted` for the methods and the blocks of a file.
+fn noted_all(p: Part) -> (Vec<(Notes, Vec<Fact>)>, Vec<(Notes, Vec<Fact>)>) {
+    let out: Vec<(Notes, Vec<Fact>)> = []
+    for m in p.code.methods { out.push(noted(p.code, m)) }
+    let blocks: Vec<(Notes, Vec<Fact>)> = []
+    for b in p.blocks { blocks.push(noted(p.code, b.method)) }
+    (move out, move blocks)
+}
+
+/// `checks_of` for each method of a file.
+fn all_checks(p: Part, w: World) -> Vec<Checks> {
+    let out: Vec<Checks> = []
+    for m in 0..p.code.methods.len() { out.push(checks_of(p, w, p.code.methods[m], p.notes[m], p.answers[m].view_of(), false)) }
+    out
+}
+
+/// What holds in each method of a file by `known`.
+fn all_known(p: Part, w: World) -> Vec<Vec<Told>> {
+    let out: Vec<Vec<Told>> = []
+    for m in 0..p.code.methods.len() { let (now, _) = known(p, w, p.code.methods[m], p.notes[m], p.answers[m].view_of()); out.push(move now) }
+    out
+}
+
+/// Finds what each method makes sure of. A round adds what is known through one more call.
+fn settle(parts: [Part], mut w: World) needs { std.tasks.Tasks } {
+    let every: Vec<u64> = []
+    for g in 0..parts.len { every.push(g) }
+    let before: u64 = 0
+    for _ in 0..DEPTH {
+        let found = std.tasks.par_map_dynamic(every.view_of(), 8, { g => all_checks(parts[g], w) })
+        let checks: Map<str, Checks> = Map.new()
+        let count: u64 = 0
+        let g: u64 = 0
+        for list in move found {
+            let m: u64 = 0
+            for x in move list {
+                let size = x.after.len() + x.answered.len() + x.yes.len() + x.no.len()
+                if size > 0 { count += size; w.checked.insert(parts[g].code.methods[m].name.clone(), true); checks.insert("$g:$m", move x) }
+                m += 1
+            }
+            g += 1
+        }
+        w.checks = move checks
+        if count == before { break }
+        before = count
+    }
+    for p in parts { for b in p.blocks { let Checks { answered } = checks_of(p, w, b.method, b.notes, b.answers.view_of(), true); w.rules.insert(b.method.name.clone(), move answered) } }
+}
+
+/// What each class builds on, by its full name: its parent, then its modules. And which are modules.
+struct Families { parents: Map<str, Vec<str>>, modules: Map<str, bool> }
+
+/// The class or module that is written as `name` in the classes `within`. Ruby looks from the inside out.
+fn full_name(known: Map<str, bool>, within: [str], name: str) -> str {
+    if name.starts_with("::") { return name[2..name.len()].clone() }
+    for w in within { let full = "$w::$name"; if known.lookup(full) is .Some(_) { return full } }
+    name.clone()
+}
+
+fn above(parts: [Part]) -> Families {
+    let out = Families { parents: Map.new(), modules: Map.new() }
+    let known: Map<str, bool> = Map.new()
+    for p in parts { for c in p.code.classes { known.insert(c.name.clone(), true) } }
+    for p in parts { for c in p.code.classes {
+        if c.module { out.modules.insert(c.name.clone(), true) }
+        let list: Vec<str> = out.parents.remove(c.name) ?? []
+        for x in c.parents { list.push(full_name(known, c.within, x)) }
+        let inside: Vec<str> = [c.name.clone()]
+        for x in c.within { inside.push(x.clone()) }
+        for x in c.mixins { list.push(full_name(known, inside, x)) }
+        out.parents.insert(c.name.clone(), move list)
+    } }
+    out
+}
+
+/// The class and all it builds on, in the order Ruby looks for a method: itself, its modules from the last one on, its parent.
+fn lineage(f: Families, class: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let met: Map<str, bool> = Map.new()
+    // The name, and whether what it builds on is done.
+    let left: Vec<(str, bool)> = [(class.clone(), false)]
+    while left.len() > 0 {
+        let (name, done) = left.pop() ?? ("", true)
+        if done { out.push(move name); continue }
+        if met.lookup(name) is .Some(_) { continue }
+        met.insert(name.clone(), true)
+        left.push((name.clone(), true))
+        if f.parents.lookup(name) is .Some(l) { for k in 0..l.len() { left.push((l[l.len() - 1 - k].clone(), false)) } }
+    }
+    out.reverse()
+    out
+}
+
+/// Whether what builds on this has a request.
+fn is_web(class: str) -> bool {
+    class.ends_with("Controller") || class == "Devise::FailureApp" || (for p in ["ActionController::", "ActionCable::", "ApplicationCable::", "Sinatra::", "Grape::"] { if class.starts_with(p) { break true } } else { false })
+}
+
+/// The checks that the callbacks of a class make, where `line` is that class and all it builds on.
+fn held_in(parts: [Part], w: World, line: [str]) -> Vec<Held> {
+    let run: Vec<Callback> = []
+    let k = line.len
+    while k > 0 {
+        k -= 1
+        for p in parts { for b in p.callbacks {
+            if b.class != line[k] { continue }
+            let left: Vec<Callback> = []
+            if !b.skips && b.early { left.push(b.clone()) }
+            for x in move run {
+                if x.name != b.name { left.push(move x); continue }
+                // The last one of a name counts, and one that may be taken back does not.
+                if !b.skips || !b.sure { continue }
+                if b.only.len() > 0 {
+                    let only: Vec<str> = []
+                    for a in x.only { if !bflog.lex.one_of(b.only, a) { only.push(a.clone()) } }
+                    if x.only.len() > 0 && only.len() == 0 { continue }
+                    x.only = move only
+                    for a in b.only { x.except.push(a.clone()) }
+                    left.push(move x)
+                } else if b.except.len() > 0 {
+                    let only: Vec<str> = []
+                    for a in b.except { if if x.only.len() > 0 { bflog.lex.one_of(x.only, a) } else { !bflog.lex.one_of(x.except, a) } { only.push(a.clone()) } }
+                    if only.len() > 0 { x.only = move only; left.push(move x) }
+                }
+            }
+            if !b.skips && !b.early { left.push(b.clone()) }
+            run = move left
+        } }
+    }
+    let out: Vec<Held> = []
+    // The callbacks so far, which run before the check.
+    let before: Vec<str> = []
+    for b in run {
+        let except = b.except.clone()
+        for n in before { except.push(n.clone()) }
+        before.push(b.name.clone())
+        if !b.sure { continue }
+        let rules: Vec<Rule> = []
+        if w.rules.lookup(b.name) is .Some(list) { for r in list { rules.push(r.clone()) } }
+        // The nearest method of this name is the one that runs.
+        if nearest(w, line[0], b.name, false) is .Some(key) { if w.checks.lookup(key) is .Some(x) { for r in x.answered { rules.push(r.clone()) } } }
+        for r in rules { if r.path.starts_with("params[") { out.push(Held { path: r.path.clone(), keep: r.keep, only: b.only.clone(), except: except.clone(), by: r.by.clone() }) } }
+    }
+    out
+}
+
+fn add(mut values: Map<str, Value>, move key: str, v: Value) {
+    let known = values.remove(key) ?? Value {}
+    values.insert(move key, either(known, v))
+}
+
+/// How often values are passed on: from a controller to a model, and on from there.
+const HOPS: u64 = 5
+
+pub fn find(files: bflog.Files) -> Result needs { std.tasks.Tasks } {
+    let count = files.scored.len()
+    let out = Result { risks: [], methods: 0 }
+    let sources: Vec<u64> = []
+    let lang = bflog.lex.lang_of("a.rb") ?? bflog.lex.Lang { tongue: bflog.lex.RUBY }
+    for s in files.scored { if s.lang.tongue == bflog.lex.RUBY && !bflog.unused.is_test(s.path) { sources.push(s.id) } }
+    for i in 0..files.others.len() { if bflog.calls.is_ruby(files.others[i].path) && !bflog.unused.is_test(files.others[i].path) { sources.push(count + i) } }
+    // Those too long to score are read all the same.
+    let known: Map<str, bool> = Map.new()
+    for o in files.others { known.insert(o.path.clone(), true) }
+    for p in files.skipped { if bflog.calls.is_ruby(p) && known.lookup(p) is .None { out.skipped.push(p.clone()) } }
+    let parts = std.tasks.par_map_dynamic(sources.view_of(), 8, { id => outline(bflog.ruby.read(if id < count { files.scored[id].text } else { files.others[id - count].text }, lang), bflog.calls.path_of(files, id)) })
+    let w = know(mut parts)
+    let every: Vec<u64> = []
+    for g in 0..parts.len() { every.push(g); out.methods += parts[g].code.methods.len() }
+    let more = std.tasks.par_map_dynamic(every.view_of(), 8, { g => all_known(parts[g], w) })
+    for g in 0..parts.len() { for m in 0..more[g].len() { for x in more[g][m] { parts[g].notes[m].facts.push(x.fact.clone()) } } }
+    for hop in 0..HOPS {
+        let found = std.tasks.par_map_dynamic(every.view_of(), 8, { g => { let all: Vec<Out> = []; for m in 0..parts[g].code.methods.len() { all.push(follow(parts[g], w, g, m)) }; all } })
+        if hop + 1 == HOPS { for list in move found { for o in move list { for r in move o.risks { out.risks.push(move r) } } }; break }
+        let next: Map<str, Value> = Map.new()
+        w.proved = Map.new()
+        for list in found { for o in list {
+            if o.proved.len() > 0 { let all: Vec<(str, u64)> = []; for (path, keep) in o.proved { all.push((path.clone(), keep)) }; w.proved.insert(o.id.clone(), move all) }
+            for (key, v) in o.given { add(mut next, key.clone(), v) }
+            if o.name.len() > 0 { for (key, v) in o.given { if !key.contains("@") { add(mut next, "*|${o.name}", v) } } }
+            for x in o.flows { for (g, m) in targets(w, x.class, x.on, x.name) {
+                let names = parts[g].code.methods[m].names.view_of()
+                let nth: u64 = 0
+                for n in names {
+                    if n.keyword { if x.nth == NONE && n.name == x.key { add(mut next, "$g:$m:${n.name}", x.value) }; continue }
+                    if x.nth == nth { add(mut next, "$g:$m:${n.name}", x.value) }
+                    nth += 1
+                }
+            } }
+        } }
+        w.values = move next
+    }
+    out.risks.sort_by(|a: Risk, b: Risk| -> std.Ordering { if a.path < b.path { .Less } else if a.path > b.path { .Greater } else if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal } })
+    out
+}

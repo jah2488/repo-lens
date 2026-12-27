@@ -1,0 +1,1271 @@
+/// One pass over a file's tokens. Scores functions (flog) and hashes statements (flay).
+namespace bflog.scan
+
+/// `cyclomatic` counts paths. `cognitive` counts reading effort: a nested decision costs more.
+/// `column` is where its name or keyword starts, in UTF-16 units from 1. `code_lines` leaves out blank lines and comments.
+pub struct Func {
+    pub file: u64, pub name: str, pub line: u64, pub end_line: u64, pub cyclomatic: u64, pub cognitive: u64, pub a: f64, pub b: f64, pub c: f64
+    pub column: u64 = 0, pub tokens: u64 = 0, pub code_lines: u64 = 0, pub parameters: u64 = 0
+}
+
+/// A statement. `shape` ignores names and literals; `exact` does not.
+@derive(Copy)
+pub struct Span { pub file: u64, pub shape: u64, pub exact: u64, pub mass: u64, pub line: u64, pub end_line: u64, pub start: u64 }
+
+/// `extents` says where each of `funcs` is, and `classes` where each class is, in the order they open.
+/// `statements` are those outside functions: at the top level, in a class or in a namespace. `blocks` are the function values that count toward the function around them.
+pub struct Report { pub funcs: Vec<Func>, pub spans: Vec<Span>, pub tokens: u64, pub extents: Vec<bflog.params.Extent> = [], pub mixins: Vec<Inside> = [], pub nested: Vec<Inside> = [], pub classes: Vec<bflog.params.Extent> = [], pub statements: Vec<bflog.params.Extent> = [], pub blocks: Vec<bflog.params.Extent> = [], pub tape: bflog.copies.Tape }
+
+/// Ruby: the token that opens a class, or `NONE`, and that of an `include`, `extend`, `prepend` or class in it.
+@derive(Copy)
+pub struct Inside { pub class: u64, pub at: u64 }
+
+pub fn Func.score(f: Func) -> f64 { std.f64.sqrt(f.a * f.a + f.b * f.b + f.c * f.c) }
+
+@derive(Copy, Eq)
+enum Role {
+    Root, Control, Function, Class, Plain, Paren, Call, Bracket,
+    /// Light: opened by one token and closed by the end of the expression or statement around it.
+    Arrow, Ternary, Single,
+}
+
+fn light(r: Role) -> bool { r == Role.Arrow || r == Role.Ternary || r == Role.Single }
+
+/// Longest run of neighbouring statements compared as one copy.
+const RUN: u64 = 12
+pub const NONE: u64 = bflog.params.NONE
+
+@derive(Copy)
+struct Frame {
+    role: Role, func: u64, control: u64, call: u64, head: u64, column: u64, wants_do: bool = false, endless: bool = false, opener: u64 = 0
+    /// Inside a parameter list, whose decisions belong to the function about to open.
+    params: bool = false
+    /// Inside a type, where `=>` is not a function.
+    typed: bool = false
+    /// The last `&&` or `||` of the open expression.
+    logic: u64 = 0
+    /// A ternary past its `:`.
+    colon: bool = false
+    /// Ruby: still in the condition, with the deeper body to come.
+    rises: bool = false
+    /// Ruby: in the body of a `rescue`, one level deeper than the block around it.
+    rescued: bool = false
+    /// Rust: the arms of a `match`.
+    arms: bool = false
+    /// Which of the report's `blocks` this is.
+    block: u64 = NONE
+    /// Python: the last block here was a `try` or `except`, whose `else` is not a second branch.
+    tried: bool = false
+}
+
+fn holds_statements(r: Role) -> bool { r == Role.Root || r == Role.Control || r == Role.Function || r == Role.Class || r == Role.Plain }
+
+/// A parameter list, the `=>` after it if there is one, and the decisions in it.
+@derive(Copy)
+struct List { open: u64, close: u64, arrow: u64, decisions: u64, effort: u64 }
+
+struct Pass {
+    out: Report, frames: Vec<Frame>, done: Vec<(u64, u64, u64)>, shape: Vec<u64>, exact: Vec<u64>, power: Vec<u64>, file: u64, min_mass: u64
+    /// Parameter lists whose function has not opened yet, innermost last.
+    lists: Vec<List> = []
+    /// Last tokens of the parameters of open function types, the last such `=>`, and the first token of the arrow function about to open.
+    type_closes: Vec<u64> = []
+    type_arrow: u64 = NONE
+    arrow_start: u64 = NONE
+    /// Where each decision that costs more when nested is.
+    nested_at: Vec<u64> = []
+}
+
+fn Pass.top(p: Pass) -> Frame { p.frames[p.frames.len() - 1] }
+fn Pass.set_head(mut p: Pass, i: u64) { p.deepen(); let k = p.frames.len() - 1; p.frames[k] = Frame { head: i, logic: 0, wants_do: false, ..p.frames[k] } }
+
+fn Pass.branch(mut p: Pass) { let f = p.top(); if f.func != NONE { p.out.funcs[f.func].b += weight(f) } }
+fn Pass.assign(mut p: Pass) { let f = p.top(); if f.func != NONE { p.out.funcs[f.func].a += weight(f) } }
+fn Pass.called(mut p: Pass) { let f = p.top(); if f.func != NONE { p.out.funcs[f.func].c += weight(f) } }
+
+/// Counts a decision for the function that holds it.
+fn Pass.decide(mut p: Pass, paths: u64, effort: u64) {
+    let f = p.top()
+    if f.params && p.lists.len() > 0 { let k = p.lists.len() - 1; p.lists[k] = List { decisions: p.lists[k].decisions + paths, effort: p.lists[k].effort + effort, ..p.lists[k] }; return }
+    if f.func == NONE { return }
+    p.out.funcs[f.func].cyclomatic += paths
+    p.out.funcs[f.func].cognitive += effort
+}
+
+/// Counts a decision that costs one more for each level around it.
+fn Pass.nested(mut p: Pass, i: u64, paths: u64) {
+    let control = p.top().control
+    p.decide(paths, 1 + control)
+    p.nested_at.push(i)
+}
+
+/// Ruby: a trailing `if` or `until` puts the statement before it one level deeper.
+fn Pass.guard(mut p: Pass) {
+    let from = p.nested_at.len()
+    while from > 0 && p.nested_at[from - 1] >= p.top().head { from -= 1 }
+    p.decide(0, p.nested_at.len() - from)
+}
+
+/// Ruby: the condition is over, so the body is one level deeper.
+fn Pass.deepen(mut p: Pass) {
+    let f = p.top()
+    if f.rises { let k = p.frames.len() - 1; p.frames[k] = Frame { rises: false, control: f.control + 1, ..f } }
+}
+
+/// Ruby: a condition starts in the open frame.
+fn Pass.rise(mut p: Pass) { let k = p.frames.len() - 1; p.frames[k] = Frame { rises: true, ..p.frames[k] } }
+
+/// Ruby: enter or leave the body of a `rescue`.
+fn Pass.rescue_body(mut p: Pass, inside: bool) {
+    let f = p.top()
+    if f.rescued == inside { return }
+    let k = p.frames.len() - 1
+    p.frames[k] = Frame { rescued: inside, control: if inside { f.control + 1 } else { f.control - 1 }, ..f }
+}
+
+/// `a && b && c` is one thing to read. JavaScript follows SonarJS, where `||` and `??` are free.
+fn Pass.logical(mut p: Pass, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang, i: u64) {
+    let f = p.top()
+    let operator = if t[i].code == 0 { t[i].text } else { t[i].code }
+    let free = f.logic == operator || (l.web() && operator != bflog.lex.AND) || (l.jsx && f.role == Role.Plain && f.head == f.opener + 1 && mate[f.opener] != NONE && one_chain(t, mate, f.head, mate[f.opener], operator))
+    p.branch()
+    p.decide(1, if free { 0u64 } else { 1u64 })
+    let k = p.frames.len() - 1
+    p.frames[k] = Frame { logic: operator, ..f }
+}
+
+/// The next `&&` or `||` starts a chain of its own.
+fn Pass.end_chain(mut p: Pass) { let k = p.frames.len() - 1; p.frames[k] = Frame { logic: 0, ..p.frames[k] } }
+
+/// Whether tokens `from..to` are one chain of `operator`: `a && b && c`.
+fn one_chain(t: [bflog.lex.Token], mate: [u64], from: u64, to: u64, operator: u64) -> bool {
+    let j = from
+    let fresh = true
+    while j < to {
+        while t[j].kind == bflog.lex.Kind.Text && mate[j] != NONE && mate[j] < to { j = mate[j] }
+        let c = t[j].code
+        if c == 58 || c == 44 || c == 63 || c == 0x2E2E2E { return false }
+        let joins = c == bflog.lex.AND || c == bflog.lex.OR || c == bflog.lex.NULLISH
+        if joins && c != operator { return false }
+        if (c == 40 || c == 91 || c == 123) && mate[j] != NONE && mate[j] < to {
+            let k = mate[j]
+            let whole = k + 1 >= to || t[k + 1].code == operator
+            if c == 40 && fresh && whole && !one_chain(t, mate, j + 1, k, operator) { return false }
+            j = k
+        }
+        fresh = joins
+        j += 1
+    }
+    true
+}
+
+/// `and`, `or`, `&&`, `||`, `??` or `?:`.
+fn is_logic(t: bflog.lex.Token) -> bool { t.kind == bflog.lex.Kind.Logic || t.code == bflog.lex.AND || t.code == bflog.lex.OR || t.code == bflog.lex.NULLISH || t.code == bflog.lex.ELVIS }
+
+/// Whether the parentheses at `i` hold nothing but an operand of the logic around them: `a && (b && c)`,
+/// not `(a && b) + 1`, `(a && b).c` or `(a ? b : c)`.
+fn joins(t: [bflog.lex.Token], mate: [u64], i: u64) -> bool {
+    let shut = mate[i]
+    if shut == NONE { return false }
+    let j = i + 1
+    while j < shut {
+        if t[j].code == 63 && t[j].start > t[j - 1].end { return false }
+        if mate[j] != NONE && mate[j] > j { j = mate[j] }
+        j += 1
+    }
+    // Python's line continuations are not part of the expression.
+    let before = if i > 1 && t[i - 1].code == 92 { i - 2 } else if i > 0 { i - 1 } else { 0u64 }
+    if i > 0 && is_logic(t[before]) {
+        if shut + 1 >= t.len || t[shut + 1].first && t[shut + 1].code != 46 { return true }
+        let c = t[shut + 1].code
+        return c == 0 || c == 92 || c == 123 || c == 41 || c == 93 || c == 125 || c == 44 || c == 59 || c == 63 || c == 58 || is_logic(t[shut + 1])
+    }
+    // First in its chain.
+    (i == 0 || t[i - 1].kind == bflog.lex.Kind.Word || t[i - 1].kind == bflog.lex.Kind.If || t[i - 1].kind == bflog.lex.Kind.Loop || t[i - 1].code == 40 || t[i - 1].code == 61 || t[i].first || t[i - 1].code == 123 || t[i - 1].code == 44 || t[i - 1].code == 58 || t[i - 1].code == 63 || t[i - 1].code == bflog.lex.FAT_ARROW)
+        && t[before].text != bflog.lex.hash("not") && shut + 1 < t.len && is_logic(t[if t[shut + 1].code == 92 && shut + 2 < t.len { shut + 2 } else { shut + 1 }])
+}
+
+/// Close the light frames on top before token `i`.
+fn Pass.shed(mut p: Pass, t: [bflog.lex.Token], mate: [u64], i: u64) { while light(p.top().role) { p.pop(t, mate, i) } }
+
+fn weight(f: Frame) -> f64 { 1.0 + f.control.to_f64() / 10.0 + f.call.to_f64() / 5.0 }
+
+@overflow(wrap)
+pub fn between(sums: [u64], power: [u64], a: u64, b: u64) -> u64 {
+    let h = sums[b] - sums[a] * power[b - a]
+    (h ^ (h >> 29)) * 0xBF58476D1CE4E5B9u64
+}
+
+@overflow(wrap)
+fn sums_of(t: [bflog.lex.Token], shape: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(t.len + 1)
+    let h: u64 = 0
+    out.push(0)
+    for x in t {
+        let v = if !shape { x.text } else if x.kind == bflog.lex.Kind.Name { 1u64 } else if x.kind == bflog.lex.Kind.Number || x.kind == bflog.lex.Kind.Text { 2u64 } else { x.text }
+        h = h * 0x9E3779B97F4A7C15u64 + (v ^ (v >> 31)) + 7
+        out.push(h)
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn powers(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(n + 1)
+    let h: u64 = 1
+    for _ in 0..n + 1 { out.push(h); h = h * 0x9E3779B97F4A7C15u64 }
+    out
+}
+
+/// Close the open statement before token `i`.
+fn Pass.finish(mut p: Pass, t: [bflog.lex.Token], i: u64) {
+    let f = p.top()
+    if !holds_statements(f.role) || i <= f.head { return }
+    p.done.push((p.frames.len(), f.head, i))
+    if f.role == Role.Root { p.out.statements.push(bflog.params.Extent { start: f.head, body: i, end: i - 1, head: f.head }) }
+    if f.role == Role.Class { p.out.statements.push(bflog.params.Extent { start: f.head, body: i, end: i - 1, head: f.head, class_from: p.frames[p.frames.len() - 2].head, class_to: f.opener }) }
+    p.set_head(i)
+    // A list with no function was a signature.
+    while !f.typed && p.list_before(i) is .Some(_) { p.lists.truncate(p.lists.len() - 1) }
+}
+
+/// The innermost parameter list, if it closed before token `i`.
+fn Pass.list_before(p: Pass, i: u64) -> Option<List> {
+    if p.lists.len() == 0 || p.lists[p.lists.len() - 1].close >= i { return .None }
+    .Some(p.lists[p.lists.len() - 1])
+}
+
+/// Close the open entry of a list, argument list or literal before token `i`.
+fn Pass.entry(mut p: Pass, i: u64) {
+    let f = p.top()
+    if !holds_statements(f.role) && !light(f.role) && i > f.head { p.done.push((p.frames.len(), f.head, i)) }
+}
+
+/// `distinct` is the size with each repeated shape counted once.
+fn Pass.emit(mut p: Pass, t: [bflog.lex.Token], a: u64, b: u64, distinct: u64) {
+    if b - a < p.min_mass { return }
+    let exact = between(p.exact, p.power, a, b)
+    let s = Span {
+        // Ten fields look like any other ten fields, so a run of one shape has to match to the letter.
+        file: p.file, shape: if distinct < p.min_mass { exact } else { between(p.shape, p.power, a, b) }, exact,
+        mass: b - a, line: t[a].line, end_line: t[b - 1].last, start: a,
+    }
+    p.out.spans.push(s)
+}
+
+/// The names of variables and parameters in a Ruby file, as the hash of their text.
+fn variables(t: [bflog.lex.Token], mate: [u64]) -> Map<u64, bool> {
+    let out: Map<u64, bool> = Map.new()
+    for i in 1..t.len {
+        // `a, b = c`
+        if is_assign(t[i].code) {
+            let j = i - 1
+            while t[j].kind == bflog.lex.Kind.Name && (j == 0 || t[j - 1].code != 46) { out.insert(t[j].text, true); if j < 2 || t[j - 1].code != 44 { break }; j -= 2 }
+        }
+        // `{ |a|`, `->(a)`, `def b(a)` and `def b a`
+        let from = i
+        let to = i
+        if t[i].code == 124 && (t[i - 1].code == 123 || t[i - 1].kind == bflog.lex.Kind.Do) { to = i + 1; while to < t.len && t[to].code != 124 { to += 1 } }
+        if t[i].code == 40 && mate[i] != NONE && t[i - 1].code == bflog.lex.THIN_ARROW { to = mate[i] }
+        if t[i - 1].kind == bflog.lex.Kind.Fn {
+            from = i + (if i + 1 < t.len && t[i + 1].code == 46 { 3u64 } else { 1u64 })
+            to = from
+            if from < t.len && t[from].code == 40 && mate[from] != NONE { to = mate[from] } else { while to < t.len && !t[to].first && t[to].code != 61 && t[to].code != 59 { to += 1 } }
+        }
+        for k in from..to { if t[k].kind == bflog.lex.Kind.Name { out.insert(t[k].text, true) } }
+    }
+    out
+}
+
+/// Whether token `i` is the name of what a function calls. Ruby needs no brackets: what is no variable is a call.
+fn is_call(src: str, t: [bflog.lex.Token], i: u64, end: u64, known: Option<Map<u64, bool>>) -> bool {
+    if i + 1 < end && t[i + 1].code == 40 { return true }
+    let .Some(names) = known else { return false }
+    if i > 0 && (t[i - 1].code == 46 || t[i - 1].code == bflog.lex.SAFE_DOT) { return true }
+    let b = src.byte(t[i].start)
+    let label = i + 1 < end && t[i + 1].code == 58 && t[i + 1].start == t[i].end
+    // What a call is made on may differ, as in `a.b` and `C.b`.
+    let on = i + 1 < end && (t[i + 1].code == 46 || t[i + 1].code == bflog.lex.SAFE_DOT)
+    !label && !on && b != '@' && b != '$' && !bflog.lex.is_upper(b) && names.lookup(t[i].text) is .None
+}
+
+/// The shape of the function in `a..b`, with the names of what its body calls.
+@overflow(wrap)
+fn calls_of(src: str, t: [bflog.lex.Token], a: u64, body: u64, b: u64, known: Option<Map<u64, bool>>) -> u64 {
+    let h: u64 = 0
+    // Not its own name: `def a(b)`, `def self.a(b)`.
+    let own = if known is .Some(_) && t[a].kind == bflog.lex.Kind.Fn { if a + 2 < b && t[a + 2].code == 46 { a + 3 } else { a + 1 } } else { body }
+    for i in a..b {
+        let k = t[i].kind
+        let v = if k == bflog.lex.Kind.Name && !(i > own && is_call(src, t, i, b, known)) { 1u64 } else if k == bflog.lex.Kind.Number || k == bflog.lex.Kind.Text { 2u64 } else { t[i].text }
+        h = h * 0x9E3779B97F4A7C15u64 + (v ^ (v >> 31)) + 7
+    }
+    h
+}
+
+/// Records a function that is too small for `emit`, if it is at least half as large as that asks for. It says more than any other run of tokens of its size.
+fn Pass.small(mut p: Pass, src: str, t: [bflog.lex.Token], e: bflog.params.Extent, known: Option<Map<u64, bool>>) {
+    let to = e.end + 1
+    let mass = to - e.start
+    if mass >= p.min_mass || mass * 2 < p.min_mass { return }
+    p.out.spans.push(Span { file: p.file, shape: calls_of(src, t, e.start, e.body, to, known), exact: between(p.exact, p.power, e.start, to), mass, line: t[e.start].line, end_line: t[e.end].last, start: e.start })
+}
+
+fn holds(shapes: [u64], shape: u64) -> bool {
+    for s in shapes { if s == shape { return true } }
+    false
+}
+
+/// Length of the shortest run that `shapes` repeats at least twice, or 0.
+fn period(shapes: [u64]) -> u64 {
+    for n in 1..shapes.len / 2 + 1 {
+        let same = true
+        for k in n..shapes.len { if shapes[k] != shapes[k - n] { same = false; break } }
+        if same { return n }
+    }
+    0
+}
+
+/// Record every statement of the block that just ended, and every short run of neighbours.
+fn Pass.flush(mut p: Pass, t: [bflog.lex.Token]) {
+    let depth = p.frames.len()
+    let from = p.done.len()
+    while from > 0 && p.done[from - 1].0 >= depth { from -= 1 }
+    let shapes: Vec<u64> = []
+    for d in p.done[from..] { shapes.push(between(p.shape, p.power, d.1, d.2)) }
+    for i in from..p.done.len() {
+        let distinct: u64 = 0
+        for j in i..std.num.min(i + RUN, p.done.len()) {
+            // Entries of a list have a comma between them.
+            if j > i && p.done[j].1 > p.done[j - 1].2 + 1 { break }
+            if distinct < p.min_mass && !holds(shapes[i - from..j - from], shapes[j - from]) { distinct += p.done[j].2 - p.done[j].1 }
+            // `a b a b` is `a b` repeated. Report the fewest repeats that are large enough, and all of them together.
+            let n = period(shapes[i - from..j + 1 - from])
+            let whole = n > 0 && (i == from || shapes[i - from - 1] != shapes[i - from - 1 + n]) && (j + 1 == p.done.len() || shapes[j + 1 - from] != shapes[j + 1 - from - n])
+            if n > 0 && !whole && p.done[j - n].2 - p.done[i].1 >= p.min_mass { continue }
+            p.emit(t, p.done[i].1, p.done[j].2, distinct)
+        }
+    }
+    p.done.truncate(from)
+}
+
+/// Whether this part of a string stops for code: `${` in JavaScript, `#{` in Ruby.
+fn opens_hole(src: str, x: bflog.lex.Token) -> bool {
+    x.end >= x.start + 3 && src.byte(x.end - 1) == '{' && (src.byte(x.end - 2) == '$' || src.byte(x.end - 2) == '#')
+}
+
+/// Partner of each bracket. The parts of a template string are linked forward, each to the next.
+pub fn mates(src: str, t: [bflog.lex.Token], holes: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(t.len)
+    let open: Vec<u64> = []
+    for i in 0..t.len {
+        out.push(NONE)
+        let c = t[i].code
+        if holes && t[i].kind == bflog.lex.Kind.Text {
+            if src.byte(t[i].start) == '}' {
+                let k = open.len()
+                while k > 0 && t[open[k - 1]].kind != bflog.lex.Kind.Text { k -= 1 }
+                if k > 0 { out[open[k - 1]] = i; open.truncate(k - 1) }
+            }
+            if opens_hole(src, t[i]) { open.push(i) }
+        }
+        if c == 40 || c == 91 || c == 123 { open.push(i) }
+        if c == 41 || c == 93 || c == 125 {
+            let want = if c == 41 { 40u64 } else if c == 93 { 91u64 } else { 123u64 }
+            let k = open.len()
+            while k > 0 && t[open[k - 1]].code != want { k -= 1 }
+            if k > 0 { out[open[k - 1]] = i; out[i] = open[k - 1]; open.truncate(k - 1) }
+        }
+    }
+    out
+}
+
+/// Rust: last token before the body of the closure whose parameters end at `i`: `|a| -> B {`.
+fn after_result(t: [bflog.lex.Token], i: u64) -> u64 {
+    if i + 1 >= t.len || t[i + 1].code != bflog.lex.THIN_ARROW { return i }
+    let j = i + 1
+    while j + 1 < t.len && t[j + 1].code != 123 { j += 1 }
+    j
+}
+
+fn opens_branch(k: bflog.lex.Kind) -> bool { k == bflog.lex.Kind.If || k == bflog.lex.Kind.Loop || k == bflog.lex.Kind.Switch || k == bflog.lex.Kind.Else }
+
+/// Whether a new line starts a new statement.
+fn breaks(prev: bflog.lex.Token, t: bflog.lex.Token, l: bflog.lex.Lang) -> bool {
+    if l.semicolons && prev.code != 125 { return false }
+    if prev.kind == bflog.lex.Kind.Op && !(prev.code == 41 || prev.code == 93 || prev.code == 125 || prev.code == 62 || prev.code == 63 || prev.code == 33 || prev.code == bflog.lex.INCREMENT || prev.code == bflog.lex.DECREMENT) { return false }
+    if prev.kind == bflog.lex.Kind.Logic { return false }
+    if t.kind == bflog.lex.Kind.Logic { return false }
+    if l.blocks == bflog.lex.Blocks.Brace && (t.kind == bflog.lex.Kind.Else || t.kind == bflog.lex.Kind.Catch) { return false }
+    let c = t.code
+    // Ruby: a hash or a lambda. Go and Rust: a block of its own.
+    if c == 0 || (c == 123 && (l.tongue == bflog.lex.GO || l.tongue == bflog.lex.RUST)) || (l.blocks == bflog.lex.Blocks.End && (c == 123 || c == bflog.lex.THIN_ARROW)) { return true }
+    !(c == 46 || c == bflog.lex.OPTIONAL_DOT || c == bflog.lex.SAFE_DOT || c == bflog.lex.FAT_ARROW || c == 63 || c == 58 || c == bflog.lex.AND || c == bflog.lex.OR || c == bflog.lex.NULLISH || c == 43 || c == 124 || c == 61 || c == 44 || c == bflog.lex.THIN_ARROW || c == 123 || c == 62)
+}
+
+/// Swift: whether a line that starts with `word` belongs to the statement before it.
+fn goes_on(word: str) -> bool { word == "where" || word == "throws" || word == "rethrows" || word == "async" }
+
+/// Whether tokens `head..i` hold the `fn` of a declaration.
+fn declares_function(t: [bflog.lex.Token], head: u64, i: u64) -> bool {
+    for j in head..i { if t[j].kind == bflog.lex.Kind.Fn && j + 1 < i && t[j + 1].kind == bflog.lex.Kind.Name { return true } }
+    false
+}
+
+fn starts_function(t: [bflog.lex.Token], head: u64, i: u64) -> bool {
+    for j in head..std.num.min(head + 2, i) { if t[j].kind == bflog.lex.Kind.Fn { return true } }
+    false
+}
+
+/// Whether the statement from `head` opens a block even when its body is on the same line: `if a: b`.
+fn has_suite(src: str, t: [bflog.lex.Token], head: u64, i: u64) -> bool {
+    if head >= i { return false }
+    let k = t[head].kind
+    let word = src[t[head].start..t[head].end]
+    k == bflog.lex.Kind.If || k == bflog.lex.Kind.Loop || k == bflog.lex.Kind.Catch || k == bflog.lex.Kind.Else || k == bflog.lex.Kind.Try || k == bflog.lex.Kind.Class
+        || word == "with" || word == "async" || (word == "case" && i > head + 1)
+}
+
+/// C: `list_for_each_entry(a, b, c)` before a statement is a loop.
+fn mark_macro_loops(src: str, mut t: Vec<bflog.lex.Token>, mate: [u64]) {
+    for i in 1..t.len() {
+        if t[i].kind != bflog.lex.Kind.Name || i + 1 >= t.len() || t[i + 1].code != 40 || mate[i + 1] == NONE || mate[i + 1] + 1 >= t.len() { continue }
+        let before = t[i - 1].code
+        if before != 59 && before != 123 && before != 125 && before != 41 && before != 58 && t[i - 1].kind != bflog.lex.Kind.Else { continue }
+        let after = t[mate[i + 1] + 1]
+        if after.kind == bflog.lex.Kind.Op && after.code != 123 && after.code != 42 && after.code != 40 && after.code != bflog.lex.INCREMENT && after.code != bflog.lex.DECREMENT { continue }
+        if src[t[i].start..t[i].end].contains("for_each") { t[i] = bflog.lex.Token { kind: .Loop, ..t[i] } }
+    }
+}
+
+fn is_assign(c: u64) -> bool {
+    c == 61 || c == 0x2B3D || c == 0x2D3D || c == 0x2A3D || c == 0x2F3D || c == 0x253D || c == 0x263D || c == 0x7C3D || c == 0x5E3D || c == 0x3A3D
+        || c == bflog.lex.OR_SET || c == bflog.lex.AND_SET || c == bflog.lex.NULLISH_SET || c == 0x2A2A3D || c == bflog.lex.INCREMENT || c == bflog.lex.DECREMENT
+}
+
+fn text(src: str, t: bflog.lex.Token) -> str { src[t.start..t.end].clone() }
+
+/// Name for a function with none of its own: the variable or key it is stored in, or the call it is passed to.
+/// `folds` is set for a block, which goes to the call and not to a key before it: `a b: 1 do`.
+fn borrowed_name(src: str, t: [bflog.lex.Token], mate: [u64], frames: [Frame], i: u64, folds: bool) -> str {
+    let f = frames[frames.len - 1]
+    let h = f.head
+    let label = NONE
+    let fresh = true
+    while h + 1 < i {
+        if t[h].code == 44 { fresh = true }
+        if fresh && t[h].kind == bflog.lex.Kind.Name && (t[h + 1].code == 61 || (t[h + 1].code == 58 && t[i].kind != bflog.lex.Kind.Do)) {
+            if !folds { return text(src, t[h]) }
+            label = h
+            fresh = false
+        }
+        if t[h].code == 40 && mate[h] != NONE && mate[h] < i { h = mate[h] }
+        h += 1
+    }
+    if label != NONE { return text(src, t[label]) }
+    let k = frames.len
+    while k > 0 {
+        k -= 1
+        let g = frames[k]
+        if g.role == Role.Call && g.opener > 0 {
+            let name = text(src, t[g.opener - 1])
+            let first = g.opener + 1
+            if first < t.len && t[first].kind == bflog.lex.Kind.Text && t[first].end - t[first].start < 90 { return "$name ${text(src, t[first])}" }
+            return name
+        }
+    }
+    if f.head < i && t[f.head].kind == bflog.lex.Kind.Name {
+        let name = text(src, t[f.head])
+        if f.head + 1 < i && t[f.head + 1].kind == bflog.lex.Kind.Text && t[f.head + 1].end - t[f.head + 1].start < 90 { return "$name ${text(src, t[f.head + 1])}" }
+        // Rake: `task a: :b do`
+        if folds && f.head + 2 < i && t[f.head + 1].kind == bflog.lex.Kind.Name && t[f.head + 2].code == 58 { return "$name ${text(src, t[f.head + 1])}" }
+        return name
+    }
+    "(anonymous)"
+}
+
+/// The function that starts at token `start` and whose body opens at token `i`, before its frame is open.
+fn Pass.extent(p: Pass, t: [bflog.lex.Token], start: u64, i: u64) -> bflog.params.Extent {
+    let k = p.frames.len() - 1
+    while light(p.frames[k].role) { k -= 1 }
+    let f = p.frames[k]
+    let place: bflog.params.Place = if f.params { .Param } else if f.role == Role.Class { .Method } else if f.role == Role.Root || f.role == Role.Function || f.role == Role.Control { .Free } else { .Value }
+    // Ruby: `class << self` is inside the class it belongs to.
+    while k > 0 && (p.frames[k].role != Role.Class || (p.frames[k].opener + 1 < t.len && t[p.frames[k].opener + 1].code == 0x3C3C)) { k -= 1 }
+    if k == 0 { return bflog.params.Extent { start, body: i, end: i, head: f.head, place } }
+    bflog.params.Extent { start, body: i, end: i, head: f.head, place, class_from: p.frames[k - 1].head, class_to: p.frames[k].opener }
+}
+
+/// Opens the function that starts at token `start` and whose body opens at token `i`.
+fn Pass.open_function(mut p: Pass, t: [bflog.lex.Token], move name: str, start: u64, i: u64, column: u64) {
+    let defaults: u64 = 0
+    let effort: u64 = 0
+    if p.list_before(i) is .Some(list) { defaults = list.decisions; effort = list.effort; p.lists.truncate(p.lists.len() - 1) }
+    p.out.funcs.push(Func { file: p.file, name: move name, line: 0, end_line: 0, cyclomatic: 1 + defaults, cognitive: effort, a: 0.0, b: defaults.to_f64(), c: 0.0 })
+    p.out.extents.push(p.extent(t, start, i))
+    p.frames.push(Frame { role: .Function, func: p.out.funcs.len() - 1, control: 0, call: 0, head: i + 1, column, opener: i })
+}
+
+/// Calls whose block holds functions and is none: groups of tests, and of Rake tasks.
+const GROUPS: [str; 7] = ["describe", "context", "suite", "namespace", "shared_examples", "shared_examples_for", "shared_context"]
+
+/// Whether the statement at token `from` calls one of `GROUPS`, as in `RSpec.describe User do`, whose block opens at token `i`.
+fn is_group(src: str, t: [bflog.lex.Token], from: u64, i: u64) -> bool {
+    let h = if from + 2 < i && t[from + 1].code == 46 && src[t[from].start..t[from].end] == "RSpec" { from + 2 } else { from }
+    if h + 1 >= i || t[h + 1].code == 46 { return false }
+    for g in GROUPS { if src[t[h].start..t[h].end] == g { return true } }
+    // `ns = namespace :a do`
+    h + 2 < i && t[h + 1].code == 61 && src[t[h + 2].start..t[h + 2].end] == "namespace"
+}
+
+/// Opens a function value whose first token is `start`. One that `folds`, such as a Ruby block, counts
+/// toward the function around it, one level deeper.
+fn Pass.open_closure(mut p: Pass, src: str, t: [bflog.lex.Token], mate: [u64], i: u64, start: u64, folds: bool) {
+    let f = p.top()
+    if f.func == NONE || !folds {
+        if folds && is_group(src, t, f.head, i) {
+            p.frames.push(Frame { role: .Class, func: NONE, control: 0, call: 0, head: i + 1, column: 0, opener: i })
+            return
+        }
+        p.open_function(t, borrowed_name(src, t, mate, p.frames, i, folds), start, i, 0)
+        return
+    }
+    p.out.blocks.push(bflog.params.Extent { start, body: i, end: i, head: f.head })
+    p.frames.push(Frame { role: .Control, func: f.func, control: f.control + 1, call: 0, head: i + 1, column: 0, opener: i, block: p.out.blocks.len() - 1 })
+}
+
+fn Pass.open(mut p: Pass, role: Role, deeper: bool, i: u64, column: u64) {
+    let f = p.top()
+    if role == Role.Class { p.out.classes.push(bflog.params.Extent { start: f.head, body: i, end: i, head: f.head }) }
+    p.frames.push(Frame { role, func: if role == Role.Class { NONE } else { f.func }, control: f.control + (if deeper { 1u64 } else { 0u64 }), call: f.call, head: i + 1, column, opener: i, params: f.params && role == Role.Plain, typed: f.typed && role == Role.Plain })
+}
+
+/// Whether the bracket at `i` opens inside a type, or the `readonly` before one stands in a type.
+fn Pass.in_type(p: Pass, src: str, t: [bflog.lex.Token], mate: [u64], i: u64) -> bool {
+    let f = p.top()
+    if f.typed { return true }
+    if i == 0 { return false }
+    let q = t[i - 1]
+    // `a: <T>(b: T) => T`
+    if t[i].code == 40 && angle_open(t, mate, i) is .Some(j) { if p.in_type(src, t, mate, j) { return true } }
+    let statement = holds_statements(f.role) && f.role != Role.Plain
+    // Between a parameter list and its `=>` there is only a return type.
+    if p.list_before(i) is .Some(list) { if list.arrow != NONE && i < list.arrow { return true } }
+    if q.code == 58 {
+        if (f.params && f.role == Role.Paren) || f.role == Role.Class { return true }
+        // A return type.
+        if p.list_before(i) is .Some(list) { if list.close + 2 == i { return true } }
+        return statement && f.head < i && t[f.head].kind != bflog.lex.Kind.Case && src[t[f.head].start..t[f.head].end] != "default"
+    }
+    if q.code == 60 || q.code == 124 || q.code == 38 || i - 1 == p.type_arrow { return true }
+    if q.code == 44 && t[i].code == 123 && statement { return true }
+    if q.code == 44 && (t[i].code == 40 || t[i].kind == bflog.lex.Kind.Name || t[i].kind == bflog.lex.Kind.Word) && (statement || (f.params && f.role == Role.Paren)) { return true }
+    if (q.kind == bflog.lex.Kind.Name || q.kind == bflog.lex.Kind.Word) && !(i > 1 && t[i - 2].code == 46) {
+        let w = src[q.start..q.end]
+        if w == "as" || w == "extends" || w == "satisfies" || w == "keyof" || w == "is" { return true }
+        // Without a space it is a call. A function may have this name too.
+        if w == "readonly" && t[i].start > q.end { return p.in_type(src, t, mate, i - 1) }
+    }
+    if !statement { return false }
+    let h = f.head
+    while h < i && (src[t[h].start..t[h].end] == "export" || src[t[h].start..t[h].end] == "declare") { h += 1 }
+    h + 1 < i && src[t[h].start..t[h].end] == "type" && t[h + 1].kind == bflog.lex.Kind.Name
+}
+
+/// The `=>` that the list opening at `i` gives parameters to, in a function or a type.
+fn Pass.before_arrow(p: Pass, t: [bflog.lex.Token], mate: [u64], i: u64) -> Option<u64> {
+    if mate[i] == NONE { return .None }
+    let j = mate[i] + 1
+    if j >= t.len { return .None }
+    if t[j].code == bflog.lex.FAT_ARROW { return .Some(j) }
+    if t[j].code != 58 || p.awaits_colon() { return .None }
+    j += 1
+    let angles: u64 = 0
+    while j < t.len {
+        let c = t[j].code
+        if c == bflog.lex.FAT_ARROW && angles == 0 { return .Some(j) }
+        if c == 60 { angles += 1 }
+        if c == 62 && angles > 0 { angles -= 1 }
+        if (c == 44 && angles == 0) || c == 59 || c == 41 || c == 93 || c == 125 || c == 61 { return .None }
+        if (c == 40 || c == 91 || c == 123) && mate[j] != NONE { j = mate[j] }
+        j += 1
+    }
+    .None
+}
+
+/// Whether frame `k` is a destructuring pattern, where `=` gives a default.
+fn Pass.is_pattern(p: Pass, src: str, t: [bflog.lex.Token], k: u64) -> bool {
+    let f = p.frames[k]
+    if !(f.role == Role.Plain || f.role == Role.Bracket) || f.opener == 0 { return false }
+    let q = t[f.opener - 1]
+    if q.code == 58 { return k > 0 && p.is_pattern(src, t, k - 1) }
+    if q.code == 40 || q.code == 44 || q.code == 91 || q.code == 123 { return true }
+    let w = src[q.start..q.end]
+    w == "const" || w == "let" || w == "var"
+}
+
+/// JavaScript's `=>` at `i`. A body in braces opens at the brace.
+fn Pass.arrow(mut p: Pass, src: str, t: [bflog.lex.Token], mate: [u64], i: u64) {
+    let own = if p.list_before(i) is .Some(list) { list.arrow == i } else { false }
+    let k = p.type_closes.len()
+    while k > 0 && p.type_closes[k - 1] != i - 1 { k -= 1 }
+    if k > 0 { p.type_closes.truncate(k - 1) }
+    if i == 0 || p.top().typed || (k > 0 && !own) { p.type_arrow = i; return }
+    let start = if p.list_before(i) is .Some(list) { list.open } else { i - 1 }
+    if angle_open(t, mate, start) is .Some(j) { start = j }
+    if start > 0 && src[t[start - 1].start..t[start - 1].end] == "async" { start -= 1 }
+    if i + 1 < t.len && t[i + 1].code == 123 { p.arrow_start = start; return }
+    let name = borrowed_name(src, t, mate, p.frames, i, false)
+    p.open_function(t, move name, start, i, 0)
+    let last = p.frames.len() - 1
+    p.frames[last] = Frame { role: .Arrow, ..p.frames[last] }
+}
+
+/// Whether the next `:` belongs to a ternary.
+fn Pass.awaits_colon(p: Pass) -> bool {
+    let k = p.frames.len() - 1
+    while light(p.frames[k].role) {
+        if p.frames[k].role == Role.Ternary && !p.frames[k].colon { return true }
+        k -= 1
+    }
+    false
+}
+
+/// The `:` at `i`, if it belongs to an open ternary.
+fn Pass.colon(mut p: Pass, t: [bflog.lex.Token], mate: [u64], i: u64) {
+    let k = p.frames.len() - 1
+    while light(p.frames[k].role) {
+        let f = p.frames[k]
+        if f.role == Role.Ternary && !f.colon {
+            while p.frames.len() > k + 1 { p.pop(t, mate, i) }
+            p.frames[k] = Frame { colon: true, head: i + 1, logic: 0, ..f }
+            return
+        }
+        k -= 1
+    }
+}
+
+fn Pass.open_light(mut p: Pass, role: Role, i: u64) {
+    let f = p.top()
+    p.frames.push(Frame { role, func: f.func, control: f.control + 1, call: f.call, head: i + 1, column: 0, opener: i, params: f.params, typed: f.typed })
+}
+
+/// Whether the `)` at `i` ends the condition of an `if` or loop whose body has no braces.
+fn bare_body(t: [bflog.lex.Token], mate: [u64], i: u64) -> bool {
+    if mate[i] == NONE || mate[i] == 0 || i + 1 >= t.len { return false }
+    let k = mate[i] - 1
+    if t[k].kind == bflog.lex.Kind.Word && k > 0 && t[k - 1].kind == bflog.lex.Kind.Loop { k -= 1 }
+    if t[k].kind != bflog.lex.Kind.If && t[k].kind != bflog.lex.Kind.Loop { return false }
+    // The end of `do { } while (x)`.
+    if k > 0 && t[k - 1].code == 125 && mate[k - 1] != NONE && mate[k - 1] > 0 && t[mate[k - 1] - 1].kind == bflog.lex.Kind.Do { return false }
+    let c = t[i + 1].code
+    t[i + 1].kind != bflog.lex.Kind.Op || c == 40 || c == 91 || c == 33 || c == 43 || c == 45 || c == 42 || c == 126 || c == bflog.lex.INCREMENT || c == bflog.lex.DECREMENT
+}
+
+/// Pop to the frame that satisfies `want`, closing statements and functions on the way.
+fn Pass.close(mut p: Pass, t: [bflog.lex.Token], mate: [u64], i: u64, paren: bool) {
+    let k = p.frames.len()
+    while k > 1 {
+        let r = p.frames[k - 1].role
+        let bracket = r == Role.Paren || r == Role.Call || r == Role.Bracket
+        if bracket == paren { break }
+        if paren { return }
+        k -= 1
+    }
+    if k <= 1 { return }
+    while p.frames.len() >= k { p.pop(t, mate, i) }
+}
+
+fn Pass.end_function(mut p: Pass, func: u64, last: u64) { p.out.extents[func] = bflog.params.Extent { end: last, ..p.out.extents[func] } }
+
+fn Pass.pop(mut p: Pass, t: [bflog.lex.Token], mate: [u64], i: u64) {
+    let top = p.top()
+    if light(top.role) {
+        if top.role == Role.Arrow { p.end_function(top.func, i - 1) }
+        p.frames.truncate(p.frames.len() - 1)
+        return
+    }
+    p.finish(t, i)
+    p.entry(i)
+    p.flush(t)
+    let f = p.top()
+    let last = if i < t.len && !f.endless && (t[i].code == 125 || t[i].kind == bflog.lex.Kind.End) { i } else { i - 1 }
+    if f.role == Role.Function { p.end_function(f.func, last) }
+    if f.block != NONE { p.out.blocks[f.block] = bflog.params.Extent { end: last, ..p.out.blocks[f.block] } }
+    if f.role == Role.Class {
+        let k = p.out.classes.len()
+        while k > 0 && p.out.classes[k - 1].body != f.opener { k -= 1 }
+        if k > 0 { p.out.classes[k - 1] = bflog.params.Extent { end: last, ..p.out.classes[k - 1] } }
+    }
+    p.frames.truncate(p.frames.len() - 1)
+    // Plain parentheses do not break up `a && (b && c)`.
+    if f.role == Role.Paren && f.logic != 0 && joins(t, mate, f.opener) { let k = p.frames.len() - 1; p.frames[k] = Frame { logic: f.logic, ..p.frames[k] } }
+}
+
+/// Name token of the function a `def`/`func`/`function` keyword at `k` declares.
+fn declared(t: [bflog.lex.Token], mate: [u64], k: u64) -> Option<u64> {
+    let j = k + 1
+    // `function* a()`, not Ruby's `def *(b)`.
+    if j < t.len && t[j].code == 42 && t[k].end - t[k].start != 3 { j += 1 }
+    if j < t.len && t[j].code == 40 {
+        if mate[j] == NONE { return .None }
+        j = mate[j] + 1
+        if j + 1 < t.len && t[j].kind == bflog.lex.Kind.Name && t[j + 1].code == 40 { return .Some(j) }
+        return .None
+    }
+    while j + 2 < t.len && t[j + 1].code == 46 { j += 2 }
+    if j < t.len && t[j].kind != bflog.lex.Kind.Text && t[j].kind != bflog.lex.Kind.Number { return .Some(j) }
+    .None
+}
+
+/// The `<` of type parameters that end just before `i`.
+fn angle_open(t: [bflog.lex.Token], mate: [u64], i: u64) -> Option<u64> {
+    if i < 2 || t[i - 1].code != 62 { return .None }
+    let depth: u64 = 0
+    let j = i
+    while j > 0 {
+        j -= 1
+        let c = t[j].code
+        if c == 62 { depth += 1 }
+        if c == 60 {
+            depth -= 1
+            if depth == 0 { return .Some(j) }
+        }
+        if (c == 41 || c == 93 || c == 125) && mate[j] != NONE { j = mate[j]; continue }
+        if c == 40 || c == 123 || c == 59 || c == bflog.lex.AND || c == bflog.lex.OR { return .None }
+    }
+    .None
+}
+
+/// Whether the comma at `i` separates type arguments: `f<A, B>(`.
+fn in_angles(t: [bflog.lex.Token], mate: [u64], i: u64) -> bool {
+    let j = i
+    while j + 1 < t.len {
+        let c = t[j].code
+        if c == 62 && t[j + 1].code == 40 {
+            let .Some(k) = angle_open(t, mate, j + 1) else { return false }
+            return k < i && k > 0 && t[k].start == t[k - 1].end && t[k - 1].kind == bflog.lex.Kind.Name
+        }
+        if (c == 91 || c == 123) && mate[j] != NONE { j = mate[j] + 1; continue }
+        if c != 0 && c != 44 && c != 46 && c != 60 && c != 62 && c != 124 && c != 38 { return false }
+        j += 1
+    }
+    false
+}
+
+/// Token before the `(` at `i`, looking past type arguments: the `f` of `f<T>(`.
+pub fn callee(t: [bflog.lex.Token], mate: [u64], i: u64) -> u64 {
+    if i == 0 { return 0 }
+    if angle_open(t, mate, i) is .Some(j) { if j > 0 && t[j].start == t[j - 1].end && t[j - 1].kind == bflog.lex.Kind.Name { return j - 1 } }
+    i - 1
+}
+
+/// Whether a `?` with no space before it starts a ternary: `a?1:2`, not `a?: B`, `a?[0]` or `int? a`.
+fn picks(prev: bflog.lex.Token, x: bflog.lex.Token, next: bflog.lex.Token, l: bflog.lex.Lang, f: Frame) -> bool {
+    if l.tongue == bflog.lex.SWIFT || !(prev.kind == bflog.lex.Kind.Name || prev.kind == bflog.lex.Kind.Word || prev.kind == bflog.lex.Kind.Number || prev.kind == bflog.lex.Kind.Text || prev.code == 41 || prev.code == 93) { return false }
+    let free = l.web() || l.tongue == bflog.lex.JAVA
+    if next.code == 40 || next.code == 91 { return free && f.role != Role.Class && f.role != Role.Plain }
+    next.code == 0 && (free || next.start == x.end)
+}
+
+/// Whether token `i` is in the return type between a parameter list and the body.
+fn Pass.in_result(p: Pass, t: [bflog.lex.Token], i: u64) -> bool {
+    if p.list_before(i) is .Some(list) { return list.arrow == NONE && list.close + 1 < i && t[list.close + 1].code == 58 }
+    false
+}
+
+/// Whether a body or a return type follows the parentheses at `i`.
+fn opens_body(t: [bflog.lex.Token], mate: [u64], i: u64) -> bool {
+    mate[i] != NONE && mate[i] + 1 < t.len && (t[mate[i] + 1].code == 123 || t[mate[i] + 1].code == 58)
+}
+
+/// Whether `name(` at `i` declares a method instead of calling one.
+fn declares(src: str, t: [bflog.lex.Token], mate: [u64], f: Frame, n: u64, i: u64) -> bool {
+    if i == 0 || src.byte(t[n].start) == '@' || mate[i] == NONE || !(f.role == Role.Class || f.role == Role.Plain || f.role == Role.Root) { return false }
+    let k = f.head
+    while k < n {
+        let c = t[k].code
+        if c == 40 && k > f.head && mate[k] != NONE && mate[k] < i { k = mate[k] + 1; continue }
+        if c == 91 && mate[k] != NONE && mate[k] <= n { k = mate[k] + 1; continue }
+        if c != 0 && c != 42 && c != 38 && c != 60 && c != 62 && c != 0x3A3A && c != 44 && c != 126 && c != 91 && c != 93 && c != 64 && c != 63 { return false }
+        k += 1
+    }
+    let j = mate[i] + 1
+    if j >= t.len { return false }
+    if t[j].code == 123 { return true }
+    if t[j].code != 58 && t[j].kind != bflog.lex.Kind.Name { return false }
+    let angles: u64 = 0
+    while j < t.len {
+        let c = t[j].code
+        if c == 60 { angles += 1 }
+        if c == 62 && angles > 0 { angles -= 1 }
+        if c == 123 {
+            // Braces of an object type, as in `(): { a: b }[] {`.
+            let q = t[j - 1].code
+            if q != 58 && q != 124 && q != 38 && q != 60 { return true }
+            if mate[j] == NONE { return false }
+            j = mate[j] + 1
+            continue
+        }
+        if c == 59 || (c == 44 && angles == 0) || c == 61 || (c == bflog.lex.FAT_ARROW && angles == 0) || c == 41 || c == 125 { return false }
+        if (c == 40 || c == 91) && mate[j] != NONE { j = mate[j] }
+        j += 1
+    }
+    false
+}
+
+pub fn scan(src: str, l: bflog.lex.Lang, file: u64, min_mass: u64) -> Report {
+    let toks = bflog.lex.tokens(src, l)
+    let mate_list = mates(src, toks.view_of(), l.regex)
+    let mate: [u64] = mate_list.view_of()
+    let c_like = l.tongue == bflog.lex.C || l.tongue == bflog.lex.CPP
+    if c_like { mark_macro_loops(src, mut toks, mate) }
+    let t: [bflog.lex.Token] = toks.view_of()
+    let p = Pass {
+        out: Report { funcs: [], spans: [], tokens: t.len, tape: bflog.copies.Tape { sums: [], starts: [], long: [] } }, frames: [Frame { role: .Root, func: NONE, control: 0, call: 0, head: 0, column: 0 }], done: [],
+        shape: sums_of(t, true), exact: sums_of(t, false), power: powers(t.len), file, min_mass,
+    }
+    let ruby = l.blocks == bflog.lex.Blocks.End
+    let py = l.blocks == bflog.lex.Blocks.Indent
+    let web = l.web()
+    let rust = l.tongue == bflog.lex.RUST
+    let swift = l.tongue == bflog.lex.SWIFT
+    let ternary = (l.tongue & (bflog.lex.JS | bflog.lex.RUBY | bflog.lex.C | bflog.lex.CPP | bflog.lex.JAVA | bflog.lex.CSHARP | bflog.lex.DART | bflog.lex.PHP | bflog.lex.SWIFT)) != 0
+    let method_open: u64 = NONE
+    let closure_open: u64 = NONE
+    for i in 0..t.len {
+        let x = t[i]
+        let prev = if i > 0 { t[i - 1] } else { bflog.lex.Token { kind: .Op, code: 59, text: 0, start: 0, end: 0, line: 0, last: 0, column: 0, first: false } }
+        let next = if i + 1 < t.len { t[i + 1] } else { bflog.lex.Token { kind: .Op, code: 59, text: 0, start: x.end, end: x.end, line: x.line, last: x.line, column: 0, first: true } }
+        let c = x.code
+        let k = x.kind
+        let hole_ends = l.regex && k == bflog.lex.Kind.Text && src.byte(x.start) == '}'
+        if (c == 44 && !(web && light(p.top().role) && in_angles(t, mate, i))) || c == 59 || c == 41 || c == 93 || c == 125 || (k == bflog.lex.Kind.Else && !(rust && prev.code == 125)) || k == bflog.lex.Kind.End || hole_ends { p.shed(t, mate, i) }
+        if hole_ends { p.close(t, mate, i, true) }
+        let base = p.frames.len() - 1
+        while light(p.frames[base].role) { base -= 1 }
+        if x.first && i > 0 && holds_statements(p.frames[base].role) {
+            if py {
+                if prev.code != 92 {
+                    p.finish(t, i)
+                    while p.frames.len() > 1 && p.top().role != Role.Plain && x.column <= p.top().column { p.pop(t, mate, i) }
+                    p.set_head(i)
+                }
+            } else if breaks(prev, x, l) && !(rust && c == 123 && prev.first && prev.column > t[p.top().head].column) && !(swift && (goes_on(src[x.start..x.end]) || src[prev.start..prev.end] == "where")) {
+                // A body on its own line is still part of its `if`.
+                if i > p.top().head { p.shed(t, mate, i) }
+                if p.top().endless { p.pop(t, mate, i) }
+                p.finish(t, i)
+            }
+        }
+        // Go: a label or a `case` in front of a statement, and a line of `var ( ... )`.
+        if l.tongue == bflog.lex.GO && i > p.top().head && (
+            (prev.code == 58 && (p.top().role == Role.Control || p.top().role == Role.Function) && (p.top().head + 2 == i || t[p.top().head].kind == bflog.lex.Kind.Case))
+            || (x.first && p.top().role == Role.Paren && breaks(prev, x, l))
+        ) { p.set_head(i) }
+        // Ruby: `def a = b` ends before what closes something around it.
+        if (c == 59 || c == 41 || c == 93 || c == 125 || k == bflog.lex.Kind.End) && p.top().endless { p.pop(t, mate, i) }
+        let f = p.top()
+        if l.regex && k == bflog.lex.Kind.Text && opens_hole(src, x) {
+            p.frames.push(Frame { role: .Bracket, func: f.func, control: f.control, call: f.call, head: i + 1, column: 0, opener: i, params: f.params, typed: f.typed })
+        } else if c == 40 {
+            let spaced = ruby && prev.end != x.start
+            let n = if web { callee(t, mate, i) } else if i > 0 { i - 1 } else { 0u64 }
+            let named = i > 0 && t[n].kind == bflog.lex.Kind.Name
+            // A C function holds no others, only macros with a body.
+            let method = l.bare_methods && !f.typed && !(c_like && f.func != NONE && f.role != Role.Class) && (named || (web && i > 0 && (f.role == Role.Class || f.role == Role.Plain) && (t[n].kind == bflog.lex.Kind.Word || t[n].kind == bflog.lex.Kind.Text || t[n].kind == bflog.lex.Kind.Number || (t[n].code == 93 && mate[n] != NONE)))) && (!web || opens_body(t, mate, i)) && declares(src, t, mate, f, n, i)
+            if method { method_open = mate[i] }
+            let declared_here = i > 1 && ((n > 0 && t[n - 1].kind == bflog.lex.Kind.Fn) || (n > 1 && t[n - 1].code == 42 && t[n - 2].kind == bflog.lex.Kind.Fn) || (i > 3 && t[i - 2].code == 46 && t[i - 4].kind == bflog.lex.Kind.Fn) || (t[i - 2].code == 41 && mate[i - 2] != NONE && mate[i - 2] > 0 && t[mate[i - 2] - 1].kind == bflog.lex.Kind.Fn))
+            let call = !method && !spaced && !declared_here && (named || prev.code == 41 || prev.code == 93 || prev.code == bflog.lex.OPTIONAL_DOT)
+            if call { p.called() }
+            let typed = web && p.in_type(src, t, mate, i)
+            let own = method || declared_here || prev.kind == bflog.lex.Kind.Fn
+            let arrow = if web && !own { p.before_arrow(t, mate, i) ?? NONE } else { NONE }
+            let list = web && (own || arrow != NONE)
+            if list && typed { p.type_closes.push(mate[i]) }
+            if list && !typed && mate[i] != NONE { p.lists.push(List { open: i, close: mate[i], arrow, decisions: 0, effort: 0 }) }
+            p.frames.push(Frame {
+                role: if call { .Call } else { .Paren }, func: if list { NONE } else { f.func }, control: if list { 0u64 } else { f.control }, call: f.call + (if call { 1u64 } else { 0u64 }), head: i + 1, column: 0, opener: i
+                params: list || f.params, typed, logic: if call || f.logic == 0 || !joins(t, mate, i) { 0u64 } else { f.logic }
+            })
+        } else if c == 91 {
+            p.frames.push(Frame { role: .Bracket, func: f.func, control: f.control, call: f.call, head: i + 1, column: 0, opener: i, params: f.params, typed: web && p.in_type(src, t, mate, i) })
+        } else if c == 41 || c == 93 {
+            p.close(t, mate, i, true)
+            if c == 41 && l.blocks == bflog.lex.Blocks.Brace && !swift && bare_body(t, mate, i) { p.open_light(.Single, i) }
+        } else if c == 123 {
+            let count = p.out.funcs.len()
+            p.open_brace(src, t, mate, l, i, method_open)
+            if p.out.funcs.len() > count && method_open < i { method_open = NONE }
+        } else if c == 125 {
+            // C: `#ifdef A`, `if (b) {`, `#else`, `if (c) {` opens two braces and closes one. The first column ends the function.
+            if l.tongue == bflog.lex.C && x.first && x.column == 0 && next.first { while p.frames.len() > 2 && p.top().func != NONE && p.top().role != Role.Function { p.pop(t, mate, i) } }
+            let method = p.top().role == Role.Function
+            p.close(t, mate, i, false)
+            // The next method may be on the same line.
+            if method && l.bare_methods && p.top().role == Role.Class && !next.first { p.finish(t, i + 1) }
+        } else if c == 59 && l.tongue == bflog.lex.GO && f.head < i && opens_branch(t[f.head].kind) {
+            // `if a := b(); a > 0 {`
+            p.shed(t, mate, i)
+        } else if c == 59 {
+            if holds_statements(f.role) { p.finish(t, i + 1) }
+            p.set_head(i + 1)
+        } else if c == 44 && web && f.role == Role.Plain && method_open < i && mate[method_open] >= f.head {
+            // In the return type of a method: `a(): Map<B, C> {`.
+        } else if c == 44 {
+            if !holds_statements(f.role) { p.entry(i); p.set_head(i + 1) } else if f.role == Role.Plain && !(l.tongue == bflog.lex.GO && opens_branch(t[f.head].kind)) && !swift && !(rust && declares_function(t, f.head, i)) || f.arms { p.finish(t, i); p.set_head(i + 1) } else { p.end_chain() }
+        } else if py && c == 58 && (next.first || starts_function(t, f.head, i) || has_suite(src, t, f.head, i)) && holds_statements(f.role) && f.role != Role.Plain {
+            p.open_suite(src, t, mate, i)
+        } else if c == bflog.lex.FAT_ARROW && f.arms {
+            // `_` is the default.
+            p.decide(if (i == f.head + 1 || t[i - 2].code == 93) && src[prev.start..prev.end] == "_" { 0u64 } else { 1u64 }, 0)
+            p.set_head(i + 1)
+        } else if c == bflog.lex.CLOSURE {
+            closure_open = i + 1
+            while closure_open < t.len && t[closure_open].code != 124 { closure_open = if mate[closure_open] != NONE && mate[closure_open] > closure_open { mate[closure_open] + 1 } else { closure_open + 1 } }
+            closure_open = after_result(t, closure_open)
+        } else if c == bflog.lex.BARE_CLOSURE && next.code == bflog.lex.THIN_ARROW {
+            closure_open = after_result(t, i)
+        } else if c == bflog.lex.BARE_CLOSURE || i == closure_open {
+            p.open_light(.Single, i)
+        } else if swift && k == bflog.lex.Kind.Name && (t[f.head].kind == bflog.lex.Kind.Case || t[f.head].kind == bflog.lex.Kind.Loop) && src[x.start..x.end] == "where" {
+            p.end_chain()
+            p.nested(i, 1)
+        } else if c == bflog.lex.FAT_ARROW && web {
+            p.arrow(src, t, mate, i)
+        } else if c == 58 && light(f.role) {
+            p.colon(t, mate, i)
+        } else if (c == bflog.lex.OPTIONAL_DOT && !rust && !(swift && prev.code == 46)) || (ruby && c == bflog.lex.SAFE_DOT) {
+            p.branch()
+            p.decide(1, 0)
+        } else if is_assign(c) {
+            if c == bflog.lex.OR_SET || c == bflog.lex.AND_SET || c == bflog.lex.NULLISH_SET { p.decide(1, 0) }
+            let attribute = l.jsx && prev.end == x.start && next.start == x.end && (next.code == 123 || next.kind == bflog.lex.Kind.Text)
+            let alias = f.head < i && t[f.head].end - t[f.head].start == 4 && src[t[f.head].start..t[f.head].end] == "type"
+            if c == 61 && web && !attribute && (f.params || p.is_pattern(src, t, p.frames.len() - 1)) { p.branch(); p.decide(1, 0) }
+            else if c == 61 && f.role == Role.Paren && !ruby && !web { p.branch() }
+            else if !(py && c == 61 && f.role == Role.Call) && !attribute && !alias { p.assign() }
+        } else if is_logic(x) {
+            p.logical(t, mate, l, i)
+        } else if c == 63 && ternary {
+            if (x.start > prev.end || c_like || picks(prev, x, next, l, f)) && next.code != 58 && next.code != 62 && next.code != 44 && !f.typed && !(web && (p.in_type(src, t, mate, i) || p.in_result(t, i))) {
+                p.branch()
+                p.nested(i, 1)
+                p.open_light(.Ternary, i)
+            }
+        } else if k == bflog.lex.Kind.Else {
+            // `else if` is counted at the `if`. The `else` of a `case` or `rescue` is not a second thought.
+            if ruby { p.rescue_body(false) }
+            // Not a Python clause: `a if b else c`, or the `else` of a `try`.
+            if py && i != f.head { p.end_chain() }
+            if py && (i != f.head || f.tried) { continue }
+            // `let Some(a) = b else {` is a condition.
+            if rust && prev.code != 125 { p.branch(); p.nested(i, 1); continue }
+            // `guard a else {` is one condition.
+            if swift && prev.code != 125 { continue }
+            if (ruby || (next.kind != bflog.lex.Kind.If && next.code != bflog.lex.THIN_ARROW)) && !(ruby && t[f.opener].kind != bflog.lex.Kind.If) { p.decide(0, 1) }
+            if l.blocks == bflog.lex.Blocks.Brace && next.code != 123 && next.code != bflog.lex.THIN_ARROW && next.kind != bflog.lex.Kind.If { p.open_light(.Single, i) }
+        } else if ruby {
+            p.ruby_word(src, t, mate, i)
+        } else if k == bflog.lex.Kind.If || k == bflog.lex.Kind.Loop || k == bflog.lex.Kind.Switch || k == bflog.lex.Kind.Catch || k == bflog.lex.Kind.Case {
+            // Not the `for` of `impl A for B` or `for<'a> Fn(&'a B)`.
+            let bound = rust && k == bflog.lex.Kind.Loop && (next.code == 60 || prev.kind == bflog.lex.Kind.Name || prev.code == 62)
+            // Swift: `if case .a = b`.
+            let pattern = swift && k == bflog.lex.Kind.Case && (prev.code == 44 || (!x.first && prev.code != 123 && prev.code != 59))
+            if prev.code != 46 && !bound && !pattern {
+                p.branch()
+                p.end_chain()
+                let chained = prev.kind == bflog.lex.Kind.Else || src[x.start..x.end] == "elif" || src[x.start..x.end] == "elseif"
+                p.decide(if k == bflog.lex.Kind.Switch { 0u64 } else { 1u64 }, if k == bflog.lex.Kind.Case { 0u64 } else if chained { 1u64 } else { 1 + f.control })
+            }
+        }
+    }
+    p.shed(t, mate, t.len)
+    while p.frames.len() > 1 { p.pop(t, mate, t.len) }
+    p.finish(t, t.len)
+    p.flush(t)
+    let starts = line_starts(t)
+    for k in 0..p.out.extents.len() {
+        let e = p.out.extents[k]
+        p.out.funcs[k].line = t[e.start].line
+        p.out.funcs[k].end_line = t[e.end].last
+        p.out.funcs[k].column = column_of(src, t[e.start].start)
+        p.out.funcs[k].tokens = e.end + 1 - e.start
+        p.out.funcs[k].code_lines = starts[e.end + 1] - starts[e.start] + (if t[e.start].first { 0u64 } else { 1u64 })
+        p.out.funcs[k].parameters = bflog.params.count(src, t, mate, l, e)
+    }
+    let known: Option<Map<u64, bool>> = if ruby { .Some(variables(t, mate)) } else { .None }
+    for k in 0..p.out.extents.len() { p.small(src, t, p.out.extents[k], known) }
+    for k in 0..p.out.blocks.len() { p.small(src, t, p.out.blocks[k], known) }
+    let lines: Vec<bflog.copies.At> = []
+    let long: Vec<bflog.copies.At> = []
+    for i in 0..t.len {
+        // The text in front of a closing tag begins with the line break.
+        let line = t[i].line + (if src.byte(t[i].start) == '\n' { 1u64 } else { 0u64 })
+        if i == 0 || line > t[i - 1].last { lines.push(bflog.copies.At { token: i, line }) }
+        if t[i].last > line { long.push(bflog.copies.At { token: i, line: t[i].last }) }
+    }
+    if t.len > 0 { lines.push(bflog.copies.At { token: t.len, line: t[t.len - 1].last + 1 }) }
+    p.out.tape = bflog.copies.Tape { sums: std.mem.replace(mut p.exact, []), starts: move lines, long: move long }
+    move p.out
+}
+
+/// How many of the tokens before each one start a line.
+fn line_starts(t: [bflog.lex.Token]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(t.len + 1)
+    let n: u64 = 0
+    out.push(0)
+    for x in t { if x.first { n += 1 }; out.push(n) }
+    out
+}
+
+/// Column of byte `at`, from 1, in the UTF-16 units that JavaScript tools count in.
+fn column_of(src: str, at: u64) -> u64 {
+    let n: u64 = 1
+    let j = at
+    while j > 0 && src.byte(j - 1) != '\n' {
+        j -= 1
+        let b = src.byte(j)
+        if b < 0x80 || b >= 0xC0 { n += if b >= 0xF0 { 2 } else { 1 } }
+    }
+    n
+}
+
+fn Pass.open_brace(mut p: Pass, src: str, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang, i: u64, method_open: u64) {
+    let f = p.top()
+    let prev = if i > 0 { t[i - 1] } else { p.open(.Plain, false, i, 0); return }
+    if l.blocks == bflog.lex.Blocks.End {
+        // A block opens on the line of its call.
+        if !t[i].first && (prev.code == 41 || prev.code == bflog.lex.THIN_ARROW || (prev.kind == bflog.lex.Kind.Name && !(i > 1 && t[i - 2].code == bflog.lex.FAT_ARROW))) { p.open_closure(src, t, mate, i, block_start(src, t, mate, f.head, i), true) } else { p.open(.Plain, false, i, 0) }
+        return
+    }
+    if l.blocks == bflog.lex.Blocks.Indent { p.open(.Plain, false, i, 0); return }
+    // A body never follows a comma: `a(): Map<B, { c: D }> {`.
+    if l.web() && (p.in_type(src, t, mate, i) || (prev.code == 44 && method_open < i && mate[method_open] >= f.head)) {
+        p.open(.Plain, false, i, 0)
+        let k = p.frames.len() - 1
+        p.frames[k] = Frame { typed: true, ..p.frames[k] }
+        return
+    }
+    if prev.code == bflog.lex.FAT_ARROW {
+        if l.web() { p.open_closure(src, t, mate, i, p.arrow_start, false) } else if l.bare_methods { p.open_closure(src, t, mate, i, std.num.min(f.head, i), true) } else { p.open(.Control, false, i, 0) }
+        return
+    }
+    if method_open != NONE && method_open < i && mate[method_open] >= f.head && mate[method_open] > 0 {
+        let at = if l.web() { callee(t, mate, mate[method_open]) } else { mate[method_open] - 1 }
+        // `[Symbol.iterator]() {`
+        let from = if t[at].code == 93 { mate[at] } else { at }
+        let start = if from > 0 && t[from - 1].kind == bflog.lex.Kind.Fn { from - 1 } else if from > 1 && t[from - 1].code == 42 && t[from - 2].kind == bflog.lex.Kind.Fn { from - 2 } else { from }
+        p.open_function(t, src[t[from].start..t[at].end].clone(), start, i, 0)
+        return
+    }
+    if l.tongue == bflog.lex.SWIFT { p.open_swift(src, t, mate, i); return }
+    let role: Role = .Plain
+    let deeper = false
+    let arms = false
+    let interface = false
+    let go = l.tongue == bflog.lex.GO
+    let j = f.head
+    while j < i {
+        let k = t[j].kind
+        // Go: the braces of `chan struct{}`, and `[]func() {` lists functions.
+        if go && k == bflog.lex.Kind.Fn && prev.kind == bflog.lex.Kind.Class { break }
+        if go && k == bflog.lex.Kind.Fn && j > 0 && t[j - 1].code == 93 && !t[j].first { break }
+        // `if a := func() b { ... }(); a {`
+        if go && k == bflog.lex.Kind.Fn {
+            let z = j + 1
+            while z < i && !(t[z].code == 123 && t[z - 1].kind != bflog.lex.Kind.Class) { z = if (t[z].code == 40 || t[z].code == 91 || t[z].code == 123) && mate[z] != NONE { mate[z] + 1 } else { z + 1 } }
+            if z < i && mate[z] < i { j = mate[z] + 1; continue }
+        }
+        if go && k == bflog.lex.Kind.Class && j + 1 < i { j += 1; continue }
+        if k == bflog.lex.Kind.Fn && !(j > 0 && t[j - 1].code == 46) {
+            if declared(t, mate, j) is .Some(n) { p.open_function(t, text(src, t[n]), j, i, 0) } else { p.open_closure(src, t, mate, i, if j > 0 && src[t[j - 1].start..t[j - 1].end] == "async" { j - 1 } else { j }, false) }
+            return
+        }
+        // C: `struct a b = { ... }` is a value.
+        if t[j].code == 61 && role == Role.Class && (l.tongue == bflog.lex.C || l.tongue == bflog.lex.CPP) { role = .Plain; break }
+        if k == bflog.lex.Kind.Class && role == Role.Plain { role = .Class; interface = src[t[j].start..t[j].end] == "interface" }
+        if role == Role.Class && l.tongue == bflog.lex.RUST { break }
+        if k == bflog.lex.Kind.If || k == bflog.lex.Kind.Loop || k == bflog.lex.Kind.Switch || k == bflog.lex.Kind.Catch || k == bflog.lex.Kind.Else || k == bflog.lex.Kind.Try || k == bflog.lex.Kind.Do { role = .Control; deeper = k != bflog.lex.Kind.Try; arms = l.tongue == bflog.lex.RUST && k == bflog.lex.Kind.Switch }
+        if (t[j].code == 40 || t[j].code == 91 || t[j].code == 123) && mate[j] != NONE && mate[j] < i { j = mate[j] }
+        j += 1
+    }
+    // `range []a{b} {`: a value in front of the body.
+    if go && role == Role.Control && mate[i] != NONE && mate[i] + 1 < t.len && !t[mate[i] + 1].first && t[mate[i] + 1].code != 59 && t[mate[i] + 1].code != 125 && t[mate[i] + 1].kind != bflog.lex.Kind.Else { role = .Plain; deeper = false }
+    if role == Role.Plain && l.triple && (prev.code == 41 || prev.kind == bflog.lex.Kind.Name) { p.open_closure(src, t, mate, i, std.num.min(f.head, i), true); return }
+    p.open(role, deeper, i, 0)
+    if arms { let k = p.frames.len() - 1; p.frames[k] = Frame { arms: true, ..p.frames[k] } }
+    if interface { let k = p.frames.len() - 1; p.frames[k] = Frame { typed: true, ..p.frames[k] } }
+}
+
+/// Swift: whether the brace at `i` holds `get { ... }`, `set(a) { ... }`, `get async throws { ... }` or `get set`.
+fn has_accessors(src: str, t: [bflog.lex.Token], mate: [u64], i: u64) -> bool {
+    let j = i + 1
+    while j < t.len && (src[t[j].start..t[j].end] == "mutating" || src[t[j].start..t[j].end] == "nonmutating") { j += 1 }
+    if j + 1 >= t.len { return false }
+    let word = src[t[j].start..t[j].end]
+    if word == "willSet" || word == "didSet" || word == "_modify" { return true }
+    if word != "get" && word != "set" { return false }
+    if t[j + 1].code == 40 { return word == "set" && mate[j + 1] == j + 3 && j + 4 < t.len && t[j + 4].code == 123 }
+    let after = src[t[j + 1].start..t[j + 1].end]
+    after == "{" || after == "}" || after == "get" || after == "set" || after == "async" || after == "throws" || after == "mutating" || after == "nonmutating"
+}
+
+/// Swift: every brace that no keyword opens is a closure or the body of a property.
+fn Pass.open_swift(mut p: Pass, src: str, t: [bflog.lex.Token], mate: [u64], i: u64) {
+    let f = p.top()
+    let accessors = has_accessors(src, t, mate, i)
+    let role: Role = .Plain
+    let deeper = false
+    let value = false
+    let property = false
+    let j = f.head
+    while j < i {
+        let k = t[j].kind
+        let word = src[t[j].start..t[j].end]
+        if k == bflog.lex.Kind.Fn {
+            if accessors { p.open(.Class, false, i, 0); return }
+            p.open_function(t, if word == "func" { if declared(t, mate, j) is .Some(n) { text(src, t[n]) } else { "func" } } else { word.clone() }, j, i, 0)
+            return
+        }
+        if k == bflog.lex.Kind.Class && role == Role.Plain && j + 1 < i && t[j + 1].kind == bflog.lex.Kind.Name { role = .Class }
+        if opens_branch(k) || k == bflog.lex.Kind.Catch || k == bflog.lex.Kind.Try || k == bflog.lex.Kind.Do { role = .Control; deeper = k != bflog.lex.Kind.Try }
+        if word == "var" { property = true }
+        if t[j].code == 61 { value = true }
+        if (t[j].code == 40 || t[j].code == 91 || t[j].code == 123) && mate[j] != NONE && mate[j] < i { j = mate[j] }
+        j += 1
+    }
+    if role != Role.Plain { p.open(role, deeper, i, 0); return }
+    if accessors { p.open(if f.func == NONE { Role.Class } else { Role.Plain }, false, i, 0); return }
+    p.open_closure(src, t, mate, i, if property && !value { f.head } else { i }, true)
+}
+
+/// Python: a colon at the end of a line opens the block its first keyword names.
+fn Pass.open_suite(mut p: Pass, src: str, t: [bflog.lex.Token], mate: [u64], i: u64) {
+    let f = p.top()
+    if f.head >= i { return }
+    let column = t[f.head].column
+    let h = if src[t[f.head].start..t[f.head].end] == "async" && f.head + 1 < i { f.head + 1 } else { f.head }
+    let k = t[h].kind
+    let word = src[t[h].start..t[h].end]
+    if k == bflog.lex.Kind.Fn {
+        if declared(t, mate, h) is .Some(n) { p.open_function(t, text(src, t[n]), h, i, column) }
+        return
+    }
+    if k == bflog.lex.Kind.Class { p.open(.Class, false, i, column); return }
+    let matches = word == "match" && i > h + 1
+    if matches { p.branch(); p.nested(h, 0) }
+    if word == "case" && i > h + 1 {
+        // `case _` is the default.
+        let default = i == h + 2 && src[t[h + 1].start..t[h + 1].end] == "_"
+        p.branch()
+        p.decide(if default { 0u64 } else { 1u64 }, 0)
+    }
+    let branch = k == bflog.lex.Kind.If || k == bflog.lex.Kind.Loop
+    let tried = if branch { false } else { f.tried || k == bflog.lex.Kind.Catch || word == "try" }
+    let z = p.frames.len() - 1
+    p.frames[z] = Frame { tried, ..f }
+    p.open(.Control, branch || matches || k == bflog.lex.Kind.Catch || (k == bflog.lex.Kind.Else && !f.tried), i, column)
+}
+
+/// Ruby: first token of the block at `i`: its own for a lambda, else that of the statement from `head`.
+fn block_start(src: str, t: [bflog.lex.Token], mate: [u64], head: u64, i: u64) -> u64 {
+    if i == 0 { return i }
+    let j = i - 1
+    if t[j].code == 41 && mate[j] != NONE && mate[j] > 0 { j = mate[j] - 1 }
+    if t[j].code == bflog.lex.THIN_ARROW { return j }
+    if j > 0 && t[j - 1].code == bflog.lex.THIN_ARROW { return j - 1 }
+    let word = src[t[j].start..t[j].end]
+    if (word == "lambda" || word == "proc") && !(j > 0 && t[j - 1].code == 46) { return j }
+    std.num.min(head, i)
+}
+
+/// Ruby: the token after the name at `n` in a `def`: `a`, `==`, `[]=` or `-@`.
+pub fn after_name(src: str, t: [bflog.lex.Token], n: u64) -> u64 {
+    let j = n + 1
+    if n >= t.len || t[n].kind != bflog.lex.Kind.Op { return j }
+    while j < t.len && t[j].start == t[j - 1].end && t[j].code != 40 && (t[j].kind == bflog.lex.Kind.Op || src[t[j].start..t[j].end] == "@") { j += 1 }
+    j
+}
+
+fn Pass.ruby_word(mut p: Pass, src: str, t: [bflog.lex.Token], mate: [u64], i: u64) {
+    let x = t[i]
+    let f = p.top()
+    let prev = if i > 0 { t[i - 1] } else { bflog.lex.Token { kind: .Op, code: 59, text: 0, start: 0, end: 0, line: 0, last: 0, column: 0, first: false } }
+    let next = if i + 1 < t.len { t[i + 1] } else { return }
+    let k = x.kind
+    let word = src[x.start..x.end]
+    if f.role == Role.Class && i == f.head && (word == "include" || word == "extend" || word == "prepend") { p.out.mixins.push(Inside { class: f.opener, at: i }) }
+    let opens = i == f.head || prev.kind == bflog.lex.Kind.Else || prev.kind == bflog.lex.Kind.Do || prev.kind == bflog.lex.Kind.Logic
+        || (prev.kind == bflog.lex.Kind.Op && prev.code != 41 && prev.code != 93 && prev.code != 125)
+        || (prev.kind == bflog.lex.Kind.Word && (src[prev.start..prev.end] == "then" || src[prev.start..prev.end] == "not"))
+    if k == bflog.lex.Kind.Fn {
+        let .Some(n) = declared(t, mate, i) else { return }
+        let after = after_name(src, t, n)
+        let named = after - 1
+        let setter = named == n && after < t.len && t[after].code == 61 && t[after].start == t[n].end
+        if setter { after += 1 }
+        if after < t.len && t[after].code == 40 && t[after].start == t[after - 1].end && mate[after] != NONE { after = mate[after] + 1 }
+        let endless = after < t.len && t[after].code == 61 && !t[after].first
+        let last = if setter { n + 1 } else { named }
+        p.open_function(t, src[t[n].start..t[last].end].clone(), i, i, 0)
+        p.set_head(last + 1)
+        if endless { let z = p.frames.len() - 1; p.frames[z] = Frame { endless: true, head: after + 1, ..p.frames[z] } }
+    } else if k == bflog.lex.Kind.Class {
+        let z = p.frames.len() - 1
+        while z > 0 && p.frames[z].role != Role.Class { z -= 1 }
+        p.out.nested.push(Inside { class: if z > 0 { p.frames[z].opener } else { NONE }, at: i })
+        p.open(.Class, false, i, 0)
+    } else if k == bflog.lex.Kind.If || k == bflog.lex.Kind.Loop {
+        if word == "elsif" {
+            p.branch()
+            p.decide(1, 1)
+            p.finish(t, i)
+            p.deepen()
+            let z = p.frames.len() - 1
+            // Without an `if` before it, there is no level to leave.
+            p.frames[z] = Frame { rises: true, control: std.num.max(p.frames[z].control, 1) - 1, ..p.frames[z] }
+            return
+        }
+        if !opens { p.shed(t, mate, i); p.guard() }
+        p.branch()
+        p.nested(i, 1)
+        if opens {
+            p.open(.Control, false, i, 0)
+            p.rise()
+            if k == bflog.lex.Kind.Loop { let z = p.frames.len() - 1; p.frames[z] = Frame { wants_do: true, ..p.frames[z] } }
+        }
+    } else if k == bflog.lex.Kind.Switch {
+        p.branch()
+        p.nested(i, 0)
+        p.open(.Control, false, i, 0)
+        p.rise()
+    } else if k == bflog.lex.Kind.Case {
+        p.deepen()
+        p.branch()
+        p.decide(1, 0)
+    } else if k == bflog.lex.Kind.Catch {
+        if i == f.head { p.rescue_body(false) }
+        p.branch()
+        p.nested(i, 1)
+        if i == f.head { p.rescue_body(true) }
+    } else if k == bflog.lex.Kind.Try {
+        if word == "begin" { p.open(.Control, false, i, 0) } else { p.rescue_body(false) }
+    } else if k == bflog.lex.Kind.Do {
+        if f.wants_do { p.deepen(); let z = p.frames.len() - 1; p.frames[z] = Frame { wants_do: false, ..p.frames[z] }; return }
+        p.shed(t, mate, i)
+        p.open_closure(src, t, mate, i, block_start(src, t, mate, p.top().head, i), true)
+    } else if k == bflog.lex.Kind.End {
+        p.close(t, mate, i, false)
+    } else if k == bflog.lex.Kind.Name && next.code != 40 {
+        let member = prev.code == 46 || prev.code == bflog.lex.SAFE_DOT
+        let command = i == f.head && !next.first && next.start > x.end && (next.kind == bflog.lex.Kind.Name || next.kind == bflog.lex.Kind.Text || next.kind == bflog.lex.Kind.Number)
+        if member || command { p.called() }
+    } else if word == "then" {
+        p.deepen()
+    } else if word == "in" && i == f.head && t[f.opener].kind == bflog.lex.Kind.Switch {
+        p.deepen()
+        p.branch()
+        p.decide(1, 0)
+    } else if word == "yield" || word == "super" || word == "raise" { p.called() }
+}

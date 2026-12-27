@@ -1,0 +1,115 @@
+/// How many parameters a function declares.
+namespace bflog.params
+
+/// Where a function is among the tokens of its file: its first, the one that opens its body, and its last.
+@derive(Copy)
+pub struct Extent {
+    pub start: u64, pub body: u64, pub end: u64
+    /// The first token of the statement or entry it is in.
+    pub head: u64 = 0
+    pub place: Place = .Free
+    /// The statement that opens the class around it, and the token that opens the class's body. `NONE` without one.
+    pub class_from: u64 = NONE, pub class_to: u64 = NONE
+}
+
+/// What holds a function: a class, a value such as an object or an argument list, a parameter list, or none of these.
+@derive(Copy, Eq)
+pub enum Place { Free, Method, Value, Param }
+
+pub const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// The token after the `>` that matches the `<` at `i`, if that comes before `to`.
+fn past_angles(t: [bflog.lex.Token], i: u64, to: u64) -> Option<u64> {
+    let depth: u64 = 0
+    for j in i..to {
+        if t[j].code == 60 { depth += 1 }
+        if t[j].code == 62 { depth -= 1; if depth == 0 { return .Some(j + 1) } }
+    }
+    .None
+}
+
+/// Entries between commas in `from..to`. What is inside brackets belongs to one entry.
+fn entries(src: str, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang, from: u64, to: u64) -> u64 {
+    let c_like = l.tongue == bflog.lex.C || l.tongue == bflog.lex.CPP
+    if c_like && from + 1 == to && src[t[from].start..t[from].end] == "void" { return 0 }
+    let n: u64 = 0
+    let filled = false
+    let j = from
+    while j < to {
+        let c = t[j].code
+        if c == 44 { if filled { n += 1 }; filled = false; j += 1; continue }
+        // Ruby: `|a; b|` declares a local.
+        if c == 59 { break }
+        // Python's `*` and `/`, and C's `...`, are not parameters.
+        let alone = (j == from || t[j - 1].code == 44) && (j + 1 == to || t[j + 1].code == 44)
+        let mark = alone && ((l.tongue == bflog.lex.PYTHON && (c == 42 || c == 47)) || (c_like && src[t[j].start..t[j].end].starts_with(".")))
+        if !mark { filled = true }
+        if (c == 40 || c == 91 || c == 123) && mate[j] != NONE && mate[j] < to { j = mate[j] + 1; continue }
+        if c == 60 && !c_like && past_angles(t, j, to) is .Some(after) { j = after; continue }
+        j += 1
+    }
+    if filled { n + 1 } else { n }
+}
+
+fn ruby(src: str, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang, e: Extent) -> u64 {
+    let j = e.start + 1
+    if j >= t.len { return 0 }
+    if t[e.start].kind == bflog.lex.Kind.Fn {
+        // `def self.a`, `def []=(b, c)`, `def a=(b)`
+        while j + 2 < t.len && t[j + 1].code == 46 { j += 2 }
+        if t[j].code == 91 && mate[j] != NONE { j = mate[j] }
+        j += 1
+        if j < t.len && t[j].code == 61 && t[j].start == t[j - 1].end { j += 1 }
+    } else if t[e.start].code != bflog.lex.THIN_ARROW {
+        // `{ |a, b|`
+        let from = e.body + 1
+        if from >= t.len || t[from].code != 124 { return 0 }
+        let to = from + 1
+        while to < t.len && t[to].code != 124 { to = if mate[to] != NONE && mate[to] > to { mate[to] + 1 } else { to + 1 } }
+        return entries(src, t, mate, l, from + 1, std.num.min(to, t.len))
+    }
+    if j >= t.len { return 0 }
+    if t[j].first || t[j].code == 61 { return 0 }
+    if t[j].code == 40 && mate[j] != NONE { return entries(src, t, mate, l, j + 1, mate[j]) }
+    // `def a b, c` ends with its line, `-> a, b {` at its body.
+    let to = j
+    while to < t.len && t[to].code != 59 && (e.body <= e.start || to < e.body) && !(t[to].first && t[to - 1].code != 44) { to = if mate[to] != NONE && mate[to] > to { mate[to] + 1 } else { to + 1 } }
+    entries(src, t, mate, l, j, to)
+}
+
+/// Swift: `{ [weak a] (b, c) in` or `{ b, c in`.
+fn swift_closure(src: str, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang, e: Extent) -> u64 {
+    let j = e.body + 1
+    if j < t.len && t[j].code == 91 && mate[j] != NONE { j = mate[j] + 1 }
+    if j >= t.len { return 0 }
+    let list = t[j].code == 40 && mate[j] != NONE
+    let k = if list { mate[j] + 1 } else { j }
+    while k < e.end && !t[k].first && src[t[k].start..t[k].end] != "in" {
+        if !list && t[k].kind != bflog.lex.Kind.Name && t[k].code != 44 { return 0 }
+        k += 1
+    }
+    if k >= e.end || src[t[k].start..t[k].end] != "in" { return 0 }
+    if list { entries(src, t, mate, l, j + 1, mate[j]) } else { entries(src, t, mate, l, j, k) }
+}
+
+pub fn count(src: str, t: [bflog.lex.Token], mate: [u64], l: bflog.lex.Lang, e: Extent) -> u64 {
+    if l.tongue == bflog.lex.RUBY { return ruby(src, t, mate, l, e) }
+    let j = e.start
+    if l.tongue == bflog.lex.SWIFT {
+        if e.start == e.body { return swift_closure(src, t, mate, l, e) }
+        if t[j].kind != bflog.lex.Kind.Fn { return 0 }
+        // `func <(a: A, b: A)`
+        j += if src[t[j].start..t[j].end] == "func" { 2 } else { 1 }
+    }
+    // Go: `func (a *A) b(`. A function value never starts a line at the left edge.
+    if l.tongue == bflog.lex.GO && t[j].first && t[j].column == 0 && j + 1 < t.len && t[j + 1].code == 40 && mate[j + 1] != NONE { j = mate[j + 1] + 1 }
+    while j < e.body {
+        let c = t[j].code
+        if c == 40 { return if mate[j] == NONE { 0 } else { entries(src, t, mate, l, j + 1, mate[j]) } }
+        if l.web() && c == 0 && j + 1 <= e.body && t[j + 1].code == bflog.lex.FAT_ARROW { return 1 }
+        if c == 91 && mate[j] != NONE { j = mate[j] + 1; continue }
+        if c == 60 && past_angles(t, j, e.body) is .Some(after) { j = after; continue }
+        j += 1
+    }
+    0
+}

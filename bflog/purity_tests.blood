@@ -1,0 +1,538 @@
+namespace bflog.tests.purity
+
+fn found(move files: Vec<(str, str)>) -> bflog.purity.Result needs { std.tasks.Tasks } {
+    let read: Vec<(str, Option<str>)> = []
+    for (path, text) in move files { read.push((move path, .Some(move text))) }
+    bflog.purity.find(bflog.sort_files(move read))
+}
+
+/// Every function as `name level`, with a `?` if the worst case is another one.
+fn levels(move files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for u in found(move files).units { out.push("${u.name} ${bflog.purity.title(u.guess)}${if u.guess_level() != u.worst_level() { "?" } else { "" }}") }
+    std.text.join(out, ", ")
+}
+
+/// The level of a method `b(x)` with this body.
+fn ruby(body: str) -> str needs { std.tasks.Tasks } { levels([("a.rb", "class A\n  def b(x)\n    $body\n  end\nend\n")]) }
+
+/// The level of a function `b(x)` with this body.
+fn web(body: str) -> str needs { std.tasks.Tasks } { levels([("a.ts", "export function b(x) {\n  $body\n}\n")]) }
+
+test "ruby: a calculation is pure" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ruby("x * 2 + 1") == "b pure"
+        assert ruby("x.to_s.strip") == "b pure"
+        assert ruby("y = x + 1\n    y == 2 ? 'a' : \"b#{y}\"") == "b pure"
+        assert ruby("[1, 2].map { |y| y + 1 }.sum") == "b pure"
+        assert ruby("raise ArgumentError, 'no' if x.nil?\n    x") == "b pure"
+    }
+}
+
+test "ruby: changing what the method made is pure, and counted" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ruby("y = []\n    y << 1\n    y.push(2)\n    y") == "b pure"
+        assert ruby("y = {}\n    y[:a] = 1\n    y") == "b pure"
+        assert ruby("[1].each_with_object({}) { |y, all| all[y] = 1 }") == "b pure"
+        assert ruby("y = ''\n    y << 'a'\n    y") == "b pure"
+        let r = found([("a.rb", "def b\n  y = []\n  y << 1\n  y.push(2)\n  n = 0\n  n += 1\nend\n")])
+        assert r.units[0].changes == 3
+    }
+}
+
+test "ruby: state of the object" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ruby("@y + x") == "b reads"
+        assert ruby("@y ||= x + 1") == "b reads"
+        assert ruby("return @y if defined?(@y)\n    @y = x + 1") == "b reads"
+        assert ruby("@y = x") == "b own"
+        assert ruby("@y += 1") == "b own"
+        assert ruby("@y << x") == "b own"
+        assert ruby("@y[x] = 1") == "b own"
+        assert ruby("self.y = x") == "b own"
+        assert ruby("ENV['A']") == "b reads"
+        // A constructor sets up what it makes.
+        assert levels([("a.rb", "class A\n  def initialize(x)\n    @x = x\n  end\nend\n")]) == "initialize pure"
+        // The state of a class is shared by all that use it.
+        assert levels([("a.rb", "class A\n  def self.b(x)\n    @x = x\n  end\nend\n")]) == "b others"
+    }
+}
+
+test "ruby: changing what others hold" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ruby("x << 1") == "b others"
+        assert ruby("x.name = 'a'") == "b others"
+        assert ruby("x[:a] = 1") == "b others"
+        assert ruby("y = x\n    y << 1") == "b others"
+        assert ruby("x.each { |y| y.name = 1 }") == "b others?"
+        assert ruby("$$y = x") == "b others"
+        assert ruby("@@y = x") == "b others"
+        assert ruby("x.sites << 1") == "b others?"
+        assert ruby("@y.name = x") == "b others"
+    }
+}
+
+test "ruby: reaching outside" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ruby("x.save!") == "b outside"
+        assert ruby("x.each(&:destroy)") == "b outside"
+        assert ruby("File.read(x)") == "b outside"
+        assert ruby("File.join(x, 'a')") == "b pure"
+        assert ruby("Net::HTTP.get(x)") == "b outside"
+        assert ruby("Rails.cache.fetch(x) { 1 }") == "b outside"
+        assert ruby("SomeJob.perform_async(x)") == "b outside"
+        assert ruby("save") == "b outside"
+        assert levels([("a.rb", "class A\n  def b\n    A.where(c: 1).first\n  end\nend\n")]) == "b outside"
+    }
+}
+
+test "ruby: logs and the clock are noted, and do not count" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ruby("Rails.logger.info('a')\n    x + 1") == "b pure"
+        assert ruby("logger.warn(x)") == "b pure"
+        assert ruby("Time.now - x") == "b pure"
+        assert ruby("SecureRandom.hex(x)") == "b pure"
+        let r = found([("a.rb", "def b\n  Rails.logger.info(1)\nend\ndef c\n  Time.now\nend\ndef d\n  c\nend\ndef e\n  1\nend\n")])
+        assert r.units[0].notes == bflog.purity.LOGS
+        assert r.units[1].notes == bflog.purity.CLOCK
+        assert r.units[2].notes == bflog.purity.CLOCK
+        assert r.units[3].notes == 0
+    }
+}
+
+test "ruby: a level comes with the call" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = "class A\n  def b\n    c\n  end\n  def c\n    d\n  end\n  def d\n    @x = 1\n  end\nend\n"
+        assert levels([("a.rb", a.clone())]) == "b own, c own, d own"
+        // On an object made here, it is nobody else's state.
+        assert levels([("a.rb", a), ("b.rb", "class B\n  def e\n    A.new.b\n  end\nend\n")]) == "b own, c own, d own, e pure"
+        // In a circle.
+        assert levels([("a.rb", "class A\n  def b\n    c\n  end\n  def c\n    b\n    save\n  end\nend\n")]) == "b outside, c outside"
+        // From a parent, a module, and a method of the class.
+        assert levels([("a.rb", "class A\n  def b\n    save!\n  end\nend\nclass C < A\n  def d\n    b\n  end\nend\n")]) == "b outside, d outside"
+        assert levels([("a.rb", "module A\n  def b\n    1\n  end\nend\nclass C\n  include A\n  def d\n    b\n  end\nend\n")]) == "b pure, d pure"
+        assert levels([("a.rb", "class A\n  def self.b\n    File.read('a')\n  end\n  def d\n    A.b\n  end\nend\n")]) == "b outside, d outside"
+    }
+}
+
+test "ruby: an argument that is passed on" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = "class A\n  def b(x)\n    x << 1\n  end\n"
+        assert levels([("a.rb", "$a  def c\n    y = []\n    b(y)\n    y\n  end\nend\n")]) == "b others, c pure"
+        assert levels([("a.rb", "$a  def c(y)\n    b(y)\n  end\n  def d\n    c([])\n  end\nend\n")]) == "b others, c others, d pure"
+        assert levels([("a.rb", "$a  def c\n    b(@y)\n  end\nend\n")]) == "b others, c own"
+    }
+}
+
+test "ruby: what is not identified leaves it open" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ruby("x.frobnicate(1)") == "b pure?"
+        assert ruby("Ledger::Thing.update_quantity(x)") == "b outside"
+        let r = found([("a.rb", "def b(x)\n  x.frobnicate(1)\nend\ndef c(x)\n  b(x)\nend\n")])
+        assert r.units[0].open == "frobnicate"
+        assert bflog.purity.title(r.units[0].worst) == "outside"
+        assert bflog.purity.title(r.units[0].guess) == "pure"
+        assert bflog.purity.title(r.units[1].worst) == "outside"
+        // One method with that name: a guess, not a proof.
+        assert levels([("a.rb", "class A\n  def zap\n    save\n  end\nend\nclass B\n  def c(x)\n    x.zap\n  end\nend\n")]) == "zap outside, c outside"
+        // What a class declares is state it holds.
+        assert levels([("a.rb", "class A\n  field :name\n  attr_reader :y\n  def b\n    name + y\n  end\nend\nclass B\n  def c(x)\n    x.name\n  end\nend\n")]) == "b reads, c pure"
+    }
+}
+
+test "web: a calculation is pure" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert web("return x * 2 + 1") == "b pure"
+        assert web("const y = x.a.b\n  return `$${y} $${Math.max(1, 2)}`") == "b pure"
+        assert web("return [1, 2].map((y) => y + 1).filter(Boolean)") == "b pure"
+        assert web("const { y = 1, ...rest } = x\n  return { y, ...rest }") == "b pure"
+        assert web("if (!x) { throw new Error('a') }\n  return JSON.stringify(x)") == "b pure"
+        assert levels([("a.ts", "export const b = (x: number): number => x + 1\n")]) == "b pure"
+        assert levels([("a.tsx", "export const B = ({ x }) => <p className=\"a\" id={x}>{x.map((y) => <i key={y}>{y}</i>)}</p>\n")]) == "B pure"
+    }
+}
+
+test "web: changing what the function made is pure, and counted" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert web("const y = []\n  y.push(1)\n  y[2] = 3\n  return y") == "b pure"
+        assert web("let n = 0\n  for (const y of [1, 2]) { n += y }\n  return n") == "b pure"
+        assert web("const y = { ...x }\n  y.a = 1\n  delete y.b\n  return y") == "b pure"
+        assert web("let n = 0\n  ;[1, 2].forEach((y) => { n += y })\n  return n") == "b pure"
+        assert web("const y = new Map()\n  y.set(1, 2)\n  return y") == "b pure"
+        assert web("return [...x].sort()") == "b pure"
+        let r = found([("a.ts", "function b() {\n  const y = []\n  y.push(1)\n  let n = 0\n  n += 1\n  n++\n  return n\n}\n")])
+        assert r.units[0].changes == 3
+    }
+}
+
+test "web: state of the object, and of a component" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("a.ts", "class A {\n  y = 1\n  constructor(x) { this.y = x }\n  b() { return this.y }\n  c() { this.y = 2 }\n  d() { this.c() }\n  e() { this.y.push(1) }\n}\n")]) == "constructor pure, b reads, c own, d own, e own"
+        assert levels([("a.tsx", "import { useState } from 'react'\nexport function B() {\n  const [y, setY] = useState(1)\n  const click = () => { setY(2) }\n  return <a onClick={click}>{y}</a>\n}\n")]) == "B reads, click own"
+        assert web("return process.env.A") == "b reads"
+        assert levels([("a.ts", "let n = 0\nexport function b() { return n }\nexport function c() { n += 1 }\nconst m = 1\nexport function d() { return m }\n")]) == "b reads, c others, d pure"
+    }
+}
+
+test "web: changing what others hold" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert web("x.a = 1") == "b others"
+        assert web("x.push(1)") == "b others"
+        assert web("x.a[0] = 1") == "b others"
+        assert web("x.sort()") == "b others"
+        assert web("const y = x.items\n  y.push(1)") == "b others"
+        assert web("Object.assign(x, { a: 1 })") == "b others"
+        assert web("return Object.assign({}, x)") == "b pure"
+        // The comma between type parameters starts no second variable.
+        assert levels([("a.ts", "const b = <T, U>(x: T[]) => { x.push(1) }\nconst c = <T, U = T>(x: T[]) => { x.push(1) }\nconst d = async <T, U = T>(x: T[]) => { x.push(1) }\n")]) == "b others, c others, d others"
+        assert web("const y = 1, z = x.items\n  z.push(y)") == "b others"
+        assert web("const y = new Map<string, number>(), z = x.items\n  z.push(y)") == "b others"
+        // A function inside changes what the one around it holds, which is that one's own business.
+        assert levels([("a.ts", "function b() {\n  let n = 0\n  const add = () => { n += 1 }\n  add()\n  return n\n}\n")]) == "b pure, add others"
+    }
+}
+
+test "web: reaching outside" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert web("return fetch(x)") == "b outside"
+        assert web("localStorage.setItem('a', x)") == "b outside"
+        assert web("document.title = x") == "b outside"
+        assert web("window.location.href = x") == "b outside"
+        assert levels([("a.ts", "import fs from 'node:fs'\nimport { readFile } from 'fs/promises'\nimport path from 'path'\nexport function b() { return fs.readFileSync('a') }\nexport function c() { return readFile('a') }\nexport function d() { return path.join('a', 'b') }\n")]) == "b outside, c outside, d pure"
+        assert web("await x.zap()") == "b outside"
+        assert web("console.log(x)\n  return Date.now()") == "b pure"
+    }
+}
+
+test "web: a level comes with the call, also from another file" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("a.ts", "export function b() { return c() }\nfunction c() { return fetch('a') }\n")]) == "b outside, c outside"
+        assert levels([("src/a.ts", "import { c as e } from './d'\nexport function b() { return e() }\n"), ("src/d.ts", "export function c() { return fetch('a') }\n"), ("src/f.ts", "export function c() { return 1 }\n")]) == "b outside, c outside, c pure"
+        assert levels([("a.ts", "import { c } from 'left-pad'\nexport function b() { return c() }\n")]) == "b pure?"
+        assert levels([("a.ts", "import { map } from 'lodash'\nexport function b(x) { return map(x, (y) => y) }\n")]) == "b pure"
+        // A function that is handed on by name runs too.
+        assert levels([("a.ts", "const c = (y) => fetch(y)\nexport function b(x) { return [1].map(c) }\n")]) == "c outside, b outside"
+        assert levels([("a.ts", "const fill = (out) => { out.push(1) }\nexport function b() {\n  const y = []\n  fill(y)\n  return y\n}\n")]) == "fill others, b pure"
+    }
+}
+
+test "modules are rated by the share of their code that changes something" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = found([("a.rb", "class A\n  def b\n    1\n  end\n  def c\n    @x = 1\n  end\nend\n"), ("b.rb", "class B\n  def d(x)\n    x.zap(1)\n  end\nend\n")])
+        assert r.modules.len() == 2
+        assert r.modules[0].name == "A"
+        assert r.modules[0].guess == 50
+        assert r.modules[0].worst == 50
+        assert r.modules[1].name == "B"
+        assert r.modules[1].guess == 0
+        assert r.modules[1].worst == 100
+    }
+}
+
+test "tests are left out, and what mixes decisions with effects comes first" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("test/a_test.rb", "class A\n  def b\n    1\n  end\nend\n")]) == ""
+        let r = found([("a.rb", "class A\n  def b(x)\n    save if x\n  end\n  def c(x)\n    if x > 1\n      if x > 2\n        save\n      else\n        destroy\n      end\n    end\n    touch if x == 4\n  end\n  def d(x)\n    x > 1 ? 1 : x > 2 ? 2 : 3\n  end\nend\n")])
+        assert r.mixed.len() == 2
+        assert r.units[r.mixed[0]].name == "c"
+        assert r.units[r.mixed[0]].effects == 3
+        assert r.units[r.mixed[1]].name == "b"
+    }
+}
+
+test "the command, and what it writes" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert bflog.parse(["purity", "--json", "a"]) is .Some(_)
+        assert bflog.parse(["purity", "flog"]) is .None
+        let r = found([("a.rb", "class A\n  def b(x)\n    save if x\n    Time.now\n  end\n  def self.c(x)\n    x.zap(1)\n  end\nend\n")])
+        let out = std.bytes.Bytes.new()
+        bflog.purity_json(mut out, r)
+        let text = out.to_str() catch { _ => "" }
+        assert text.contains("{\"path\":\"a.rb\",\"name\":\"A#b\",\"line\":2,\"endLine\":5,\"codeLines\":4,\"decisions\":1,\"effects\":1,\"localChanges\":0,\"guess\":\"outside\",\"worst\":\"outside\",\"why\":\"save, line 3\",\"notes\":[\"clock\"],\"unidentified\":\"\"}")
+        assert text.contains("\"name\":\"A.c\"")
+        assert text.contains("\"guess\":\"pure\",\"worst\":\"outside\",\"why\":\"\",\"notes\":[],\"unidentified\":\"zap\"}")
+        assert text.contains("{\"path\":\"a.rb\",\"name\":\"A\",\"functions\":2,\"codeLines\":7,\"guess\":57,\"worst\":100,")
+        assert text.contains("\"mixed\":[0]")
+    }
+}
+
+test "ruby: names that many things have" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // A list has these too, so one of ours with that name says nothing.
+        assert levels([("a.rb", "class A\n  def any?\n    save\n  end\nend\nclass B\n  def c(x)\n    x.any?\n  end\nend\n")]) == "any? outside, c pure?"
+        // A field of that name is the better guess, and all of ours are the worst.
+        assert levels([("a.rb", "class A\n  def site\n    save\n  end\nend\nclass D\n  field :site\nend\nclass B\n  def c(x)\n    x.site\n  end\nend\n")]) == "site outside, c pure?"
+        assert levels([("a.rb", "class A\n  def site\n    1\n  end\nend\nclass D\n  field :site\nend\nclass B\n  def c(x)\n    x.site\n  end\nend\n")]) == "site pure, c pure"
+        // What comes with a field.
+        assert levels([("a.rb", "class A\n  field :open\n  belongs_to :site\n  def b\n    open? && open_was && site_id\n  end\nend\nclass B\n  def c(x)\n    x.open? && x.site_id\n  end\nend\n")]) == "b reads, c pure"
+    }
+}
+
+test "ruby: constants that hold values" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ruby("NAMES.fetch(x)") == "b pure"
+        assert ruby("Site::NAMES.find { |y| y == x }") == "b pure"
+        assert ruby("NAMES << x") == "b others"
+        assert ruby("REDIS.get(x)") == "b outside"
+    }
+}
+
+test "ruby: metrics and loggers under other names" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ruby("Example::Metrics.count('a', x)") == "b pure"
+        assert ruby("log(x).error('a')") == "b pure"
+        assert ruby("logger.with_fields(a: 1).info(x)") == "b pure"
+    }
+}
+
+test "ruby: what the framework gives an object" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ruby("params[:a]") == "b reads"
+        assert ruby("params.require(:a).permit(:b)") == "b reads"
+        assert ruby("errors.add(:a, 'b')") == "b own"
+        assert ruby("name_changed? && name_was") == "b reads"
+    }
+}
+
+test "ruby: methods of the class itself" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("a.rb", "class A\n  def self.b(x)\n    new.c\n  end\n  def c\n    1\n  end\nend\n")]) == "b pure, c pure"
+        assert levels([("a.rb", "class A\n  def self.b(x)\n    first\n  end\nend\n")]) == "b outside"
+        // In a concern.
+        assert levels([("a.rb", "module A\n  class_methods do\n    def b\n      save\n    end\n  end\nend\nclass C\n  include A\nend\nclass D\n  def e\n    C.b\n  end\nend\n")]) == "b outside, e outside"
+    }
+}
+
+test "ruby: super runs the method above" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("a.rb", "class A\n  def b\n    save\n  end\nend\nclass C < A\n  def b\n    super\n  end\nend\n")]) == "b outside, b outside"
+        assert levels([("a.rb", "class A\n  def b\n    1\n  end\nend\nclass C < A\n  def b\n    super + 1\n  end\nend\n")]) == "b pure, b pure"
+    }
+}
+
+test "ruby: an object of a known class, and a block that is passed" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("a.rb", "class A\n  def call\n    save\n  end\nend\nclass B\n  def c\n    y = A.new\n    y.call\n  end\nend\n")]) == "call outside, c outside"
+        assert levels([("a.rb", "class A\n  def call\n    File.read('a')\n  end\nend\nclass B\n  def c\n    y = A.new(1)\n    y.call\n  end\n  def d(&block)\n    block.call(1)\n  end\nend\n")]) == "call outside, c outside, d pure"
+    }
+}
+
+test "web: reading the page is no change of it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert web("return document.getElementById(x)") == "b reads"
+        assert web("return window.location.href.includes(x)") == "b reads"
+        assert web("return window.encodeURIComponent(x)") == "b pure"
+        assert web("return x.getBoundingClientRect()") == "b reads"
+        assert web("return localStorage.getItem(x)") == "b outside"
+    }
+}
+
+test "web: lists and maps that never change" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("a.ts", "import { List, Map } from 'immutable'\nexport function b(x) { return List(x).push(1) }\nexport function c(x) { return Map({ a: x }).set('a', 1) }\n")]) == "b pure, c pure"
+        assert web("return x.set('a', 1)") == "b pure?"
+        assert web("x.set('a', 1)") == "b others?"
+        assert web("return x.get('a') + x.getIn(['a', 'b'])") == "b pure"
+        assert web("return x.get('/a')") == "b pure?"
+        assert web("return x.get('a').then(String)") == "b pure?"
+        assert web("return await x.get('a')") == "b outside"
+        assert web("x.setHours(1)") == "b others"
+        assert levels([("a.ts", "import dayjs from 'dayjs'\nexport function b(x) { return dayjs(x).add(1, 'day').toDate() }\n")]) == "b pure"
+    }
+}
+
+test "web: stores and what a component is given" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("a.ts", "export const b = (x) => (dispatch, getState) => dispatch({ a: getState().a })\n")]) == "b pure, (anonymous) others"
+        assert levels([("a.tsx", "export function B({ onSave }) {\n  const save = () => { onSave(1) }\n  return <a onClick={save} />\n}\n")]) == "B pure, save pure"
+        assert levels([("a.tsx", "class B extends React.Component {\n  c() { this.setState({ a: 1 }) }\n}\n")]) == "c own"
+        assert web("return new Promise((resolve) => resolve(x))") == "b pure"
+        assert levels([("a.ts", "let y\nexport function b() { return (y ??= 1) }\n")]) == "b reads"
+        assert web("x.history.push('/a')") == "b outside"
+    }
+}
+
+test "a value that is one of two values" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert web("const y = x && x.map(String)\n  return y.sort()") == "b pure"
+        assert web("const y = x ? [] : [1]\n  y.push(1)\n  return y") == "b pure"
+        assert web("const y = x ? [] : x\n  y.push(1)\n  return y") == "b others"
+        assert ruby("y = x && x.dup\n    y << 1") == "b pure"
+        assert ruby("y = x ? [] : [1]\n    y << 1") == "b pure"
+        assert ruby("y = x.nil? ? [] : x\n    y << 1") == "b others"
+        assert web("browserHistory.push(x)") == "b outside"
+    }
+}
+
+test "ruby: what a method does after an error" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ruby("x + 1\n  rescue TypeError => e\n    @y = e") == "b own"
+        assert ruby("x + 1\n  ensure\n    x << 1") == "b others"
+        assert levels([("a.rb", "def b(x)\n  x + 1\nend\ndef c(x)\n  @y = x\nend\n")]) == "b pure, c others"
+    }
+}
+
+test "web: comparing is no change" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert web("return x.a !== 1 && x.a === 2 && x.b != 3 && x.b == 4 && x.c <= 5 && x.c >= 6") == "b pure"
+        assert web("x.a += 1") == "b others"
+    }
+}
+
+test "web: a function for the store runs later" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("a.ts", "export function b(x) {\n  return withClient((dispatch, getState, api) => dispatch({ x }))\n}\n")]) == "b pure?, withClient others"
+        assert levels([("a.ts", "import { useQuery } from '@tanstack/react-query'\nexport function useB(x) {\n  return useQuery({ queryKey: [x], queryFn: () => fetch(x) })\n}\n")]) == "useB outside, queryFn outside"
+    }
+}
+
+test "ruby: methods that a concern gives the class, and clients" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("a.rb", "module X::A\n  module ClassMethods\n    def find(x)\n      1\n    end\n  end\nend\nclass C\n  include X::A\nend\nclass D\n  def e\n    C.find(1)\n  end\nend\n")]) == "find pure, e pure"
+        assert ruby("Some::Client.new(x).get_all_drains(1)") == "b outside"
+    }
+}
+
+test "web: a page element that the function makes itself is its own" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert web("const n = document.createElement(x)\n  n.className = 'a'\n  n.setAttribute('b', 'c')\n  n.addEventListener('d', x)\n  n.append(document.createTextNode('e'))\n  return n") == "b pure"
+        assert web("const n = document.createElement(x)\n  document.body.append(n)") == "b outside"
+        assert web("x.append(document.createElement('a'))") == "b others?"
+        assert web("x.setAttribute('b', 'c')") == "b outside"
+        assert web("x.parentNode.replaceChild(x, x.next)") == "b outside"
+    }
+}
+
+test "ruby: a list of other records is a query, and a held connection reaches out" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("a.rb", "class A\n  has_many :bills\n  belongs_to :site\n  def b\n    bills.any?\n  end\n  def c\n    site\n  end\nend\n")]) == "b outside, c reads?"
+        assert ruby("@conn.request(x)") == "b outside"
+        assert ruby("@conn.name_of(x)") == "b reads?"
+    }
+}
+
+test "ruby: a file that ends inside the parameters of a block" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("a.rb", "class A\n  def b(x)\n    y = x.map do |")]) == "b pure?"
+    }
+}
+
+test "web: waiting for what the function around it was given" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("a.ts", "export function store(run) {\n  return { async find(x) { return await run(x) } }\n}\n")]) == "store pure, find outside"
+        assert levels([("a.ts", "export function store(done) {\n  const close = () => { done() }\n  return close\n}\n")]) == "store pure, close pure"
+        assert web("return await x(1)") == "b pure"
+    }
+}
+
+test "web: methods named like a word of the language" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("a.ts", "import axios from 'axios'\nexport async function b(x) { return await axios.delete(x) }\n")]) == "b outside"
+        assert web("x.delete(1)") == "b others?"
+        assert levels([("a.ts", "class A {\n  delete(x) { this.n = x }\n  b() { this.delete(1) }\n}\n")]) == "delete own, b own"
+        assert web("x.save?.(1)") == "b outside"
+    }
+}
+
+test "web: an inner function that changes what the outer one was given" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("a.ts", "export function b(x) {\n  const put = (k, v) => { x[k] = v }\n  put('a', 1)\n  return x\n}\n")]) == "b others, put others"
+        // It only sets the variable anew.
+        assert levels([("a.ts", "export function b(x) {\n  let y = x\n  const next = () => { y = y.parent }\n  next()\n  return y\n}\n")]) == "b pure, next others"
+    }
+}
+
+test "web: a type with commas" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert web("const m: Map<string, number> = x\n  m.set('a', 1)") == "b others?"
+        assert web("const m: Record<string, Map<string, string>> = x.y ?? {}\n  m.a = 1") == "b others"
+        assert web("const m: Map<string, number> = new Map()\n  m.set('a', 1)") == "b pure"
+    }
+}
+
+test "web: harmless names in other places" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("a.ts", "export function b(req, res) { res.status(200).json({ ok: true }) }\n")]) == "b outside"
+        assert web("return x.json()") == "b pure"
+        assert web("return await x.find({})") == "b outside"
+        assert web("return x.find((y) => y)") == "b pure"
+        assert web("window.location.replace(x)") == "b outside"
+        assert web("return window.location.href.replace('a', x)") == "b reads"
+        assert levels([("a.ts", "import _, { merge } from 'lodash'\nexport function b(x) { _.set(x, 'a.b', 1) }\nexport function c(x) { return merge({}, x) }\nexport function d(x) { merge(x, { a: 1 }) }\n")]) == "b others, c pure, d others"
+        assert levels([("a.ts", "const fs = require('fs')\nconst { execSync } = require('child_process')\nfunction b(x) { fs.writeFileSync(x, 1) }\nfunction c(x) { execSync(x) }\n")]) == "b outside, c outside"
+    }
+}
+
+test "web: a change after a label or a word like type" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert web("switch (x.type) {\n    case 'add': x.items.push(1)\n  }") == "b others"
+        assert levels([("a.js", "let last = 0\nexport function b(x) {\n  const kind = x.type\n  last = kind\n}\n")]) == "b others"
+    }
+}
+
+test "web: what a reducer collects" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert web("return x.reduce((acc, y) => { acc[y.k] = y; return acc }, {})") == "b pure"
+        assert web("return x.reduce((acc, y) => { y.k = 1; return acc }, {})") == "b others"
+        assert web("return x.reduce((acc, y) => { acc[y.k] = y; return acc }, x.start)") == "b others"
+        assert levels([("a.ts", "import { produce } from 'immer'\nexport function b(x) { return produce(x, (d) => { d.n = 1 }) }\n")]) == "b pure"
+    }
+}
+
+test "ruby: methods called by name, commands and strings" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ruby("x.try(:save)") == "b outside"
+        assert ruby("x&.try(:update, a: 1)") == "b outside"
+        assert ruby("x.try(:name)") == "b pure?"
+        assert ruby("x.try(:strip)") == "b pure"
+        assert ruby("x.public_send(:clear)") == "b others"
+        assert ruby("x.force_encoding('UTF-8')") == "b others"
+        assert ruby("x.dup.force_encoding('UTF-8')") == "b pure"
+        assert ruby("`ls #{x}`") == "b outside"
+        assert ruby("%x(ls)") == "b outside"
+    }
+}
+
+test "ruby: what is passed on to another object is no field" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert levels([("a.rb", "class A\n  delegate :save, :name, to: :record\n  def b\n    save\n  end\n  def c\n    name\n  end\nend\n")]) == "b outside, c reads?"
+    }
+}
+
+test "ruby: a call on an entry of a table" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ruby("y = { a: Foo }\n    y[x].process(1)") == "b pure?"
+    }
+}
+
+test "ruby: a copy that takes the place of the argument" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ruby("x = x.dup\n    x[:a] = 1\n    x") == "b pure"
+        assert ruby("x = x.dup if x.frozen?\n    x[:a] = 1") == "b others"
+        assert ruby("x[:b] = 1\n    x = x.dup") == "b others"
+        assert ruby("if x.nil?\n      x = {}\n    end\n    x[:a] = 1") == "b others"
+        assert ruby("y = +''\n    y << 'a'\n    y") == "b pure"
+        assert ruby("x = x.dup\n    x[:a], x[:b] = 1, 2\n    x[:c] = 3") == "b pure"
+    }
+}
+
+test "ruby: values with the name of an effect" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ruby("x.head.sha") == "b pure?"
+        assert ruby("x.transaction { 1 }") == "b outside"
+        assert ruby("x.transaction do\n      1\n    end") == "b outside"
+        assert ruby("x.pull(a: 1)") == "b outside"
+    }
+}
+
+test "changes through Reflect, call, ENV and a class named like a metric" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert web("Reflect.set(x, 'a', 1)") == "b others"
+        assert web("return Reflect.get(x, 'a')") == "b pure"
+        assert web("x.save.call(null, 1)") == "b pure?"
+        assert ruby("ENV.delete('A')") == "b others"
+        assert ruby("ENV.fetch('A')") == "b reads"
+        assert ruby("Usage::Metrics.delete_all") == "b outside"
+        assert ruby("Usage::Metrics.increment(1)") == "b pure"
+    }
+}

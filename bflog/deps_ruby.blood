@@ -1,0 +1,311 @@
+/// Which file declares each constant that Ruby files use.
+namespace bflog.deps_ruby
+
+const NONE: u64 = bflog.params.NONE
+
+/// A class or module, by its full name. `within` are the names around it, from the inside out.
+/// `owns` is not set if there are only other classes in it, which makes it a folder of names.
+pub struct Class { pub name: str, pub within: Vec<str>, pub parents: Vec<str>, pub owns: bool }
+
+/// A constant that code names, in the class with number `at`. An association may mean one of several names, the likeliest first.
+pub struct Use { pub names: Vec<str>, pub at: u64, pub line: u64 }
+
+pub struct Part { pub classes: Vec<Class>, pub constants: Vec<str>, pub uses: Vec<Use> }
+
+/// Associations of ActiveRecord and Mongoid. The second list takes a name in the plural.
+const ONE: [str; 4] = ["belongs_to", "has_one", "embeds_one", "embedded_in"]
+const MANY: [str; 3] = ["has_many", "embeds_many", "has_and_belongs_to_many"]
+
+/// Folders in which files only add to what others declare.
+const REOPENED: [str; 2] = ["core_ext", "monkey_patches"]
+/// Folders in which they do unless they are named after it.
+const MIXED: [str; 3] = ["patches", "initializers", "extensions"]
+
+fn is_constant(c: bflog.ruby.Code, i: u64) -> bool { c.is_name(i) && bflog.lex.is_upper(c.src.byte(c.t[i].start)) }
+
+/// `SshKey` for `ssh_key`, and `A::B` for `a/b`.
+fn camel(word: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let up = true
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if b == '_' { up = true; continue }
+        if b == '/' { out.push_str("::"); up = true; continue }
+        out.push_byte(if up && b >= 'a' && b <= 'z' { b - 32 } else { b })
+        up = false
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// The names that the plural `word` may stand for.
+fn singular(word: str) -> Vec<str> {
+    let n = word.len()
+    let out: Vec<str> = []
+    if word.ends_with("zzes") && n > 4 { out.push(camel(word[0..n - 3])) }
+    if word.ends_with("ies") && n > 3 { out.push(camel("${word[0..n - 3]}y")) }
+    if word.ends_with("s") && n > 1 { out.push(camel(word[0..n - 1])) }
+    if word.ends_with("es") && n > 2 { out.push(camel(word[0..n - 2])) }
+    if word.ends_with("people") { out.push(camel("${word[0..n - 6]}person")) }
+    if word.ends_with("children") { out.push(camel(word[0..n - 3])) }
+    if word.ends_with("ses") && n > 3 { out.push(camel("${word[0..n - 2]}is")) }
+    out.push(camel(word))
+    out
+}
+
+/// The classes that the association at token `i` may mean.
+fn associated(c: bflog.ruby.Code, i: u64) -> Vec<str> {
+    let w = c.word(i)
+    let many = bflog.lex.one_of(MANY, w)
+    if (!many && !bflog.lex.one_of(ONE, w)) || !c.t[i].first { return [] }
+    let from = if c.code(i + 1) == 40 { i + 2 } else { i + 1 }
+    if from >= c.t.len() || c.t[from].kind != bflog.lex.Kind.Text || c.src.byte(c.t[from].start) != ':' { return [] }
+    let to = if from == i + 2 && c.mate[i + 1] != NONE { c.mate[i + 1] } else { c.statement_end(i, c.t.len()) }
+    let given = ""
+    for j in from..to {
+        if !c.is_label(j) || j + 2 >= c.t.len() { continue }
+        // Records of any class.
+        if c.word(j) == "polymorphic" && c.word(j + 2) == "true" { return [] }
+        if c.word(j) == "class_name" && c.t[j + 2].kind == bflog.lex.Kind.Text { given = bflog.calls.named(c.src, c.t.view_of(), j + 2) }
+    }
+    if given.len() > 0 { return [move given] }
+    let name = bflog.calls.named(c.src, c.t.view_of(), from)
+    if many { singular(name) } else { [camel(name)] }
+}
+
+/// `A` for `::A`
+fn bare(name: str) -> str { if name.starts_with("::") { name[2..name.len()].clone() } else { name.clone() } }
+
+pub fn read(src: str, l: bflog.lex.Lang) -> Part {
+    let c = bflog.ruby.read(src, l)
+    let out = Part { classes: [], constants: [], uses: [] }
+    // The class around each region, and the one around that class.
+    let own: Map<u64, u64> = Map.new()
+    for k in 0..c.classes.len() {
+        let x: view bflog.ruby.Class = c.classes[k]
+        own.insert(x.block, k)
+        let parents = x.parents.clone()
+        for m in x.mixins { parents.push(m.clone()) }
+        out.classes.push(Class { name: x.name.clone(), within: x.within.clone(), parents: move parents, owns: x.parents.len() > 0 })
+    }
+    let home: Vec<u64> = []
+    for r in 0..c.regions.len() { let up = c.regions[r].up; home.push(own.lookup(r) ?? (if up == NONE { NONE } else { home[up] })) }
+    // A class without others in it is no folder.
+    let folder: Vec<bool> = Vec.filled<bool>(c.classes.len(), false)
+    for x in c.classes { let up = home[c.regions[x.block].up]; if up != NONE { folder[up] = true } }
+    for k in 0..c.classes.len() { if !folder[k] { out.classes[k].owns = true } }
+    let seen: Map<str, bool> = Map.new()
+    // Where the name of a class ends that has just been opened. Its parent is looked up outside of it.
+    let named: u64 = 0
+    let head: u64 = 0
+    for i in 0..c.t.len() {
+        let k = home[c.place[i]]
+        let kind = c.t[i].kind
+        if kind == bflog.lex.Kind.Class && c.opened.lookup(i) is .Some(r) {
+            if home[r] != k && own.lookup(r) is .Some(_) {
+                named = i + 1
+                while (c.is_name(named) || c.code(named) == 0x3A3A) && !c.t[named].first { named += 1 }
+                if c.code(i + 1) == 0x3C3C { named = i + 1 }
+                head = named
+                while head < c.t.len() && !c.t[head].first && c.code(head) != 59 { head += 1 }
+                continue
+            }
+        }
+        if i < named { continue }
+        let at = if i < head && k != NONE { home[c.regions[c.classes[k].block].up] } else { k }
+        if i >= head && k != NONE && kind != bflog.lex.Kind.End && c.code(i) != 59 { out.classes[k].owns = true }
+        let names = associated(c, i)
+        if names.len() > 0 { out.uses.push(Use { names: move names, at, line: c.t[i].line }); continue }
+        if !is_constant(c, i) || c.is_label(i) || (i > 0 && c.is_dot(i - 1)) { continue }
+        // Read with the part before it. `a::B` depends on what `a` is.
+        if i > 1 && c.code(i - 1) == 0x3A3A && c.t[i - 1].start == c.t[i - 2].end && (c.is_name(i - 2) || c.code(i - 2) == 41 || c.code(i - 2) == 93) { continue }
+        let name = c.word(i)
+        if i > 0 && c.code(i - 1) == 0x3A3A { name = "::$name" }
+        let j = i
+        while c.code(j + 1) == 0x3A3A && c.t[j + 1].start == c.t[j].end && is_constant(c, j + 2) { name = "$name::${c.word(j + 2)}"; j += 2 }
+        // `Integer(a)` calls a method.
+        if j == i && c.code(j + 1) == 40 && c.t[j + 1].start == c.t[j].end { continue }
+        if (c.t[i].first || (name.starts_with("::") && c.t[i - 1].first)) && bflog.calls.sets(c.code(j + 1)) { out.constants.push(if k == NONE || name.starts_with("::") { bare(name) } else { "${c.classes[k].name}::$name" }); continue }
+        let key = "$at $name"
+        if seen.lookup(key) is .Some(_) { continue }
+        seen.insert(move key, true)
+        out.uses.push(Use { names: [move name], at, line: c.t[i].line })
+    }
+    out
+}
+
+/// Several files declare it, and none is named after it.
+const SEVERAL: u64 = NONE - 1
+
+/// Every constant of ours. `homes` has the file that declares it: one, or one for each program in the repository, or `SEVERAL`. It is empty for a folder of names and for what belongs to a library. `parents` are written as in the code, with the names around them.
+struct Known { homes: Map<str, Vec<u64>>, parents: Map<str, Vec<(str, Vec<str>)>> }
+
+/// A path or a name without what tells `GithubAPI` from `github_api`.
+fn plain(text: str) -> str { std.text.lower(text).replace("_", "").replace("::", "/") }
+
+/// The path without its ending, as `plain` writes it.
+fn stem(path: str) -> str {
+    let dot = path.len()
+    while dot > 0 && path.byte(dot - 1) != '.' { dot -= 1 }
+    plain(path[0..std.num.max(dot, 1) - 1])
+}
+
+fn ends_as(stem: str, name: str) -> bool { stem == name || stem.ends_with("/$name") }
+
+/// Whether the file is named after the constant, or after one around it.
+fn is_named_after(path: str, name: str) -> bool {
+    let whole = plain(name)
+    let end = whole.len()
+    while true {
+        if ends_as(path, whole[0..end]) { return true }
+        while end > 0 && whole.byte(end - 1) != '/' { end -= 1 }
+        if end == 0 { return false }
+        end -= 1
+    }
+    false
+}
+
+/// The gems that a Gemfile.lock gets from elsewhere, by their names as `plain` writes them.
+pub fn gems(lock: str, mut out: Map<str, bool>) {
+    let inside = false
+    for line in lock.lines() {
+        if !line.starts_with(" ") && line.len() > 0 { inside = line.starts_with("GEM") }
+        if !inside || !line.starts_with("    ") || line.starts_with("     ") { continue }
+        let end: u64 = 4
+        while end < line.len() && line.byte(end) != ' ' { end += 1 }
+        out.insert(plain(line[4..end]).replace("-", ""), true)
+    }
+}
+
+/// `A` for `A::B`
+fn outermost(name: str) -> str { let i: u64 = 0; while i < name.len() && name.byte(i) != ':' { i += 1 }; name[0..i].clone() }
+
+fn know(files: [u64], paths: [str], parts: [Part], gems: Map<str, bool>) -> Known {
+    // Constants that some code gives a value, which is no way to add to a library.
+    let set: Map<str, bool> = Map.new()
+    let out = Known { homes: Map.new(), parents: Map.new() }
+    let all: Map<str, Vec<u64>> = Map.new()
+    for f in 0..parts.len {
+        let adds = bflog.paths.in_folder(paths[files[f]], REOPENED)
+        for x in parts[f].classes {
+            let list: Vec<u64> = all.remove(x.name) ?? []
+            if x.owns && !adds && (list.len() == 0 || list[list.len() - 1] != f) { list.push(f) }
+            all.insert(x.name.clone(), move list)
+            let above: Vec<(str, Vec<str>)> = out.parents.remove(x.name) ?? []
+            for p in x.parents { above.push((p.clone(), x.within.clone())) }
+            out.parents.insert(x.name.clone(), move above)
+        }
+        if adds { continue }
+        for name in parts[f].constants { set.insert(name.clone(), true); let list: Vec<u64> = all.remove(name) ?? []; if list.len() == 0 || list[list.len() - 1] != f { list.push(f) }; all.insert(name.clone(), move list) }
+    }
+    let stems: Vec<str> = []
+    for f in files { stems.push(stem(paths[f])) }
+    for name in all.keys_view() {
+        let home: Vec<u64> = []
+        if all.lookup(name) is .Some(list) {
+            if !bflog.lex.one_of(bflog.calls.LIBRARY, name) {
+                let whole = plain(name)
+                // The files named after all of it. Or one named after what is around it.
+                for f in list { if ends_as(stems[f], whole) { home.push(f) } }
+                if home.len() == 0 {
+                    let near = NONE
+                    let count: u64 = 0
+                    for f in list { if is_named_after(stems[f], name) { near = f; count += 1 } }
+                    let ours = set.lookup(name) is .Some(_) || (list.len() == 1 && !bflog.paths.in_folder(paths[files[list[0]]], MIXED) && gems.lookup(plain(outermost(name))) is .None)
+                    if count == 1 { home.push(near) } else if list.len() > 1 { home.push(SEVERAL) } else if list.len() == 1 && ours { home.push(list[0]) }
+                }
+            }
+        }
+        out.homes.insert(name.clone(), move home)
+    }
+    out
+}
+
+/// How much of their folders two paths share.
+fn shared(a: str, b: str) -> u64 {
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a.byte(i) == b.byte(i) { i += 1; if a.byte(i - 1) == '/' { at = i } }
+    at
+}
+
+/// The one of `homes` that is nearest to the file at `path`, or `SEVERAL`.
+fn nearest(homes: [u64], files: [u64], paths: [str], path: str) -> u64 {
+    if homes.len == 0 { return NONE }
+    if homes.len == 1 { return homes[0] }
+    let best = SEVERAL
+    let most: u64 = 0
+    for h in homes {
+        if paths[files[h]] == path { return h }
+        let n = shared(paths[files[h]], path)
+        if n > most { best = h; most = n } else if n == most { best = SEVERAL }
+    }
+    best
+}
+
+/// The full name that `name` means in a class with these names around it, itself first.
+fn meant(k: Known, around: [str], name: str) -> Option<str> {
+    if name.starts_with("::") { let full = bare(name); return if k.homes.lookup(full) is .Some(_) { .Some(move full) } else { .None } }
+    for a in around { let full = "$a::$name"; if k.homes.lookup(full) is .Some(_) { return .Some(move full) } }
+    if around.len > 0 {
+        let line: Vec<str> = [around[0].clone()]
+        let i: u64 = 0
+        while i < line.len() && i < 100 {
+            if k.parents.lookup(line[i]) is .Some(list) {
+                for (p, within) in list {
+                    let .Some(full) = written(k, within.view_of(), p) else { continue }
+                    let inner = "$full::$name"
+                    if k.homes.lookup(inner) is .Some(_) { return .Some(move inner) }
+                    if !bflog.lex.one_of(line.view_of(), full) { line.push(move full) }
+                }
+            }
+            i += 1
+        }
+    }
+    if k.homes.lookup(name) is .Some(_) { .Some(name.clone()) } else { .None }
+}
+
+/// The full name of a parent, as far as the names around it tell.
+fn written(k: Known, around: [str], name: str) -> Option<str> {
+    if name.starts_with("::") { return .Some(bare(name)) }
+    for a in around { let full = "$a::$name"; if k.homes.lookup(full) is .Some(_) { return .Some(move full) } }
+    if k.homes.lookup(name) is .Some(_) { .Some(name.clone()) } else { .None }
+}
+
+/// `A::B` for `A::B::C`, or an empty string.
+fn shorter(name: str) -> str {
+    let i = name.len()
+    while i > 0 && name.byte(i - 1) != ':' { i -= 1 }
+    if i > 2 { name[0..i - 2].clone() } else { "" }
+}
+
+/// The links between Ruby files, as `(from, to, line)`, and how many uses may mean one of several files. `files` are the numbers of the files that `parts` were read from.
+pub fn links(files: [u64], paths: [str], parts: [Part], gems: Map<str, bool>) -> (Vec<(u64, u64, u64)>, u64) {
+    let k = know(files, paths, parts, gems)
+    let out: Vec<(u64, u64, u64)> = []
+    let open: u64 = 0
+    for f in 0..parts.len {
+        for u in parts[f].uses {
+            let around: Vec<str> = []
+            if u.at != NONE { around.push(parts[f].classes[u.at].name.clone()); for w in parts[f].classes[u.at].within { around.push(w.clone()) } }
+            let full: Option<str> = .None
+            let whole = true
+            for name in u.names {
+                let rest = name.clone()
+                whole = true
+                while true {
+                    full = meant(k, around.view_of(), rest)
+                    rest = shorter(rest)
+                    if full is .Some(_) || rest.len() == 0 { break }
+                    whole = false
+                }
+                if full is .Some(_) { break }
+            }
+            let .Some(name) = move full else { continue }
+            let home = if k.homes.lookup(name) is .Some(list) { nearest(list.view_of(), files, paths, paths[files[f]]) } else { NONE }
+            // What is not known in `A::B` is made there, if the file is named after it. Else it is most likely a library that we add to.
+            if !whole && (home >= SEVERAL || !ends_as(stem(paths[files[home]]), plain(name))) { continue }
+            if home == SEVERAL { open += 1 } else if home != NONE && home != f { out.push((files[f], files[home], u.line)) }
+        }
+    }
+    (move out, open)
+}

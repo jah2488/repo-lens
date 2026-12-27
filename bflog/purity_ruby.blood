@@ -1,0 +1,567 @@
+/// What each Ruby method does by itself, and what it calls.
+namespace bflog.purity_ruby
+
+const NONE: u64 = bflog.params.NONE
+
+/// Methods of plain values, which change nothing on any object.
+pub const VALUES: [str; 182] = [
+    "to_s", "to_i", "to_f", "to_r", "to_c", "to_d", "to_sym", "to_str", "to_proc", "to_json", "to_param", "to_date", "to_time", "to_datetime", "inspect", "nil?", "is_a?", "kind_of?", "instance_of?", "respond_to?", "class", "hash", "eql?", "equal?",
+    "frozen?", "freeze", "dup", "clone", "deep_dup", "strip", "lstrip", "rstrip", "chomp", "chop", "chr", "downcase", "upcase", "capitalize", "swapcase", "start_with?", "end_with?", "starts_with?", "ends_with?", "gsub", "sub", "tr", "delete_prefix", "delete_suffix", "squeeze", "split", "lines", "chars", "bytes", "bytesize",
+    "encoding", "encode", "valid_encoding?", "unicode_normalize", "unpack", "unpack1", "pack", "match", "match?", "scan", "captures", "named_captures", "ljust", "rjust", "center", "succ", "ord", "oct", "abs", "ceil", "floor", "round", "truncate", "divmod", "fdiv", "modulo", "zero?", "positive?", "negative?", "even?", "odd?", "between?", "clamp",
+    "presence", "present?", "blank?", "try", "try!", "squish", "humanize", "titleize", "underscore", "camelize", "classify", "demodulize", "deconstantize", "pluralize", "singularize", "parameterize", "dasherize", "html_safe",
+    "with_indifferent_access", "symbolize_keys", "stringify_keys", "deep_symbolize_keys", "deep_stringify_keys", "deep_merge", "reverse_merge", "transform_values", "transform_keys", "merge", "slice", "except", "dig", "key?", "has_key?", "value?", "keys", "values", "values_at", "fetch", "compact_blank", "tally", "invert", "bsearch",
+    "iso8601", "utc", "strftime", "in_time_zone", "beginning_of_day", "end_of_day", "beginning_of_month", "end_of_month", "beginning_of_hour", "days", "day", "hours", "hour", "minutes", "minute", "seconds", "second", "weeks", "week", "months", "month", "years", "year", "wday", "since", "advance", "megabytes", "kilobytes", "gigabytes",
+    "id", "_id", "object_id", "message", "backtrace", "yield_self", "errors", "permit", "require", "created_at", "updated_at", "ne", "nin", "gt", "gte", "lt", "lte", "itself", "then", "tap", "instance_variable_get", "constantize", "safe_constantize", "in?",
+]
+/// Methods of a list. On a relation or a query they may load it.
+pub const LISTS: [str; 73] = [
+    "map", "flat_map", "collect", "filter_map", "select", "filter", "reject", "find", "detect", "find_index", "index", "rindex", "find_all", "any?", "all?", "none?", "one?", "many?", "each", "each_with_index", "each_with_object", "each_pair", "each_key", "each_value", "each_slice", "each_cons", "each_char", "each_line", "reverse_each", "with_index", "with_object",
+    "inject", "reduce", "sum", "count", "first", "last", "second", "third", "min", "max", "min_by", "max_by", "minmax", "sort", "sort_by", "group_by", "partition", "uniq", "compact", "flatten", "zip", "take", "drop", "take_while", "drop_while", "include?", "exclude?", "member?", "empty?", "size", "length", "to_a", "to_h", "to_set", "entries", "lazy", "index_by", "index_with", "join", "reverse", "times", "cycle",
+]
+/// Methods whose result is a new value.
+const COPIES: [str; 78] = [
+    "to_s", "to_i", "to_f", "to_sym", "to_json", "inspect", "dup", "clone", "deep_dup", "strip", "lstrip", "rstrip", "chomp", "chop", "downcase", "upcase", "capitalize", "gsub", "sub", "tr", "squeeze", "split", "lines", "chars", "bytes", "scan", "squish", "humanize", "titleize", "underscore", "camelize", "delete_prefix", "delete_suffix", "parameterize", "encode", "pack", "unpack",
+    "with_indifferent_access", "symbolize_keys", "stringify_keys", "deep_symbolize_keys", "deep_stringify_keys", "deep_merge", "reverse_merge", "transform_values", "transform_keys", "merge", "slice", "except", "keys", "values", "values_at", "tally", "invert", "map", "flat_map", "collect", "filter_map", "select", "filter", "reject", "find_all", "sort", "sort_by", "group_by", "partition", "uniq", "compact", "flatten", "zip", "take", "drop", "index_by", "index_with", "join", "reverse", "pluck", "to_h",
+]
+/// Methods that give back what they are called on.
+const KEEPS: [str; 14] = ["tap", "each", "each_with_index", "each_pair", "each_key", "each_value", "reverse_each", "freeze", "force_encoding", "push", "concat", "merge!", "presence", "itself"]
+/// Methods that change what they are called on.
+const MUTATORS: [str; 63] = [
+    "push", "append", "prepend", "unshift", "shift", "pop", "insert", "concat", "clear", "replace", "store", "add", "add?", "subtract", "delete_if", "delete_at", "keep_if", "fill", "write_attribute", "instance_variable_set", "assign_attributes", "force_encoding",
+    "merge!", "deep_merge!", "reverse_merge!", "map!", "collect!", "select!", "filter!", "reject!", "compact!", "flatten!", "uniq!", "sort!", "sort_by!", "reverse!", "shuffle!", "rotate!", "slice!", "except!", "transform_values!", "transform_keys!", "symbolize_keys!", "stringify_keys!", "deep_symbolize_keys!", "deep_stringify_keys!",
+    "gsub!", "sub!", "strip!", "lstrip!", "rstrip!", "chomp!", "chop!", "downcase!", "upcase!", "capitalize!", "squeeze!", "squish!", "tr!", "succ!", "next!", "compact_blank!", "encode!",
+]
+/// Methods that reach the database, a queue, the network or the client.
+const REACHES: [str; 110] = [
+    "save", "save!", "create", "create!", "update", "update!", "update_attribute", "update_attributes", "update_attributes!", "update_column", "update_columns", "upsert", "destroy", "destroy!", "destroy_all", "delete_all", "update_all", "insert_one", "insert_many", "insert_all", "update_one", "update_many", "delete_one", "delete_many", "replace_one", "bulk_write",
+    "find_one", "find_one_and_update", "find_one_and_delete", "find_and_modify", "find_by", "find_by!", "find_or_create_by", "find_or_create_by!", "find_or_initialize_by", "find_each", "find_in_batches", "in_batches", "first_or_create", "first_or_create!", "first_or_initialize", "where", "pluck", "exists?", "exists", "aggregate", "estimated_count", "distinct", "count_documents", "touch", "reload", "atomically", "with_lock", "transaction", "add_to_set", "unset", "inc", "pull", "pull_all", "bit", "rename",
+    "perform_async", "perform_in", "perform_at", "perform_later", "perform_now", "perform_inline", "perform_bulk", "deliver", "deliver_now", "deliver_later", "deliver!", "enqueue", "enqueue_in", "enqueue_at", "publish", "broadcast",
+    "sleep", "system", "exec", "spawn", "fork", "exit", "exit!", "abort", "at_exit", "render", "render_to_string", "redirect_to", "redirect_back", "head", "send_file", "send_data", "respond_to", "respond_with", "download", "upload", "open", "popen", "expire", "setex", "setnx", "hset", "hget", "hdel", "lpush", "rpush", "zadd", "sadd", "incr",
+]
+/// Those that are the name of a value too, if they have neither arguments nor a block: `pull_request.head`.
+const NOUNS: [str; 9] = ["head", "open", "transaction", "bit", "pull", "inc", "rename", "exists", "distinct"]
+/// Methods that call the one they are given the name of.
+const SENDERS: [str; 5] = ["try", "try!", "public_send", "send", "__send__"]
+/// The same, on a constant only: elsewhere they are methods of lists, hashes and strings.
+const QUERIES: [str; 27] = ["find", "first", "last", "all", "count", "any?", "none?", "each", "map", "delete", "get", "post", "put", "patch", "request", "fetch", "any_of", "all_of", "in", "nin", "not", "or", "order_by", "order", "limit", "includes", "joins"]
+/// Methods that write a log or a metric.
+const LOGGERS: [str; 21] = ["info", "warn", "error", "debug", "fatal", "increment", "decrement", "gauge", "timing", "histogram", "distribution", "notify", "leave_breadcrumb", "add_metadata", "count_metric", "measure", "event", "log", "tagged", "with_fields", "set_tags"]
+const LOG_CONSTANTS: [str; 11] = ["Bugsnag", "Sentry", "Honeybadger", "Rollbar", "NewRelic", "Datadog", "StatsD", "Statsd", "Metrics", "Librato", "ActiveSupport::Notifications"]
+const CLOCKS: [str; 5] = ["Time", "Date", "DateTime", "Random", "SecureRandom"]
+const NOWS: [str; 9] = ["now", "current", "today", "tomorrow", "yesterday", "new", "zone", "rand", "bytes"]
+/// Constants that only calculate, with the methods of theirs that do more.
+const PLAIN: [str; 57] = [
+    "Array", "Base64", "BigDecimal", "BSON", "CGI", "Comparable", "Data", "Digest", "ERB", "Enumerator", "Float", "Hash", "IPAddr", "Integer", "JSON", "MultiJson", "Oj", "Math", "MatchData", "Mime", "Nokogiri", "NilClass", "Numeric", "Object", "OpenSSL", "OpenStruct", "Pathname", "Proc", "Rack", "Range", "Rational", "Regexp", "Set", "SortedSet", "String", "StringIO", "Struct", "Symbol", "URI", "Addressable", "YAML", "Zlib", "Class", "Module", "Method", "Encoding", "Gem", "Benchmark", "Shellwords", "JWT", "PublicSuffix", "ActionController", "ActiveModel", "HashWithIndifferentAccess", "Exception", "StandardError", "ArgumentError",
+]
+const LOADERS: [str; 6] = ["open", "load_file", "safe_load_file", "read", "write", "glob"]
+const REACHING: [str; 27] = ["File", "IO", "Dir", "Net", "HTTP", "HTTParty", "Faraday", "RestClient", "Excon", "Typhoeus", "Redis", "REDIS", "Process", "Kernel", "Open3", "Socket", "TCPSocket", "UDPSocket", "FileUtils", "Tempfile", "Resolv", "Sidekiq", "ActiveRecord", "Mongoid", "Mongo", "Signal", "Fiber"]
+/// Methods of `File` and `Process` that only calculate, or only read the clock.
+const PATHS: [str; 7] = ["join", "basename", "extname", "dirname", "expand_path", "split", "fnmatch"]
+/// What an object of our own may be asked for, read or worked out, by how the name starts. On a constant that is not ours they reach outside.
+const VERBS: [str; 28] = ["update", "create", "delete", "destroy", "send", "post", "put", "patch", "get", "fetch", "list", "cancel", "retrieve", "publish", "enqueue", "upload", "download", "notify", "deliver", "sync", "refresh", "revoke", "register", "remove", "add", "set", "save", "persist"]
+const FIELDS: [str; 8] = ["attr_reader", "attr_accessor", "attr", "field", "embeds_many", "embeds_one", "attribute", "class_attribute"]
+const RELATIONS: [str; 3] = ["belongs_to", "has_one", "embedded_in"]
+/// What code calls a connection to another program.
+const LINKS: [str; 7] = ["conn", "connection", "client", "http", "redis", "socket", "session"]
+/// What the framework gives an object, besides what the class declares.
+pub const FRAMEWORK: [str; 27] = ["params", "request", "response", "session", "cookies", "headers", "flash", "controller_name", "action_name", "errors", "id", "_id", "class", "attributes", "changes", "changed", "changed?", "previous_changes", "new_record?", "persisted?", "destroyed?", "created_at", "updated_at", "jid", "object_id", "hash", "to_s"]
+/// Words that are no call of a method with effects.
+const RESERVED: [str; 41] = [
+    "self", "nil", "true", "false", "return", "break", "next", "redo", "retry", "then", "in", "not", "and", "or", "alias", "undef", "yield", "defined?", "__method__", "__FILE__", "__dir__", "raise", "fail", "throw", "catch", "loop", "lambda", "proc", "binding", "block_given?", "format", "sprintf", "require", "require_relative", "freeze", "private", "public", "protected", "pp", "when", "from",
+]
+const MAKERS: [str; 10] = ["format", "sprintf", "Array", "Hash", "String", "Integer", "Float", "lambda", "proc", "BigDecimal"]
+
+/// What a local variable holds: where that comes from, and its class if it was made with `A.new`.
+struct Local { origin: bflog.purity.Origin, class: str }
+
+/// A value: where it comes from, its class if that is known, and its first token.
+struct Value { origin: bflog.purity.Origin, class: str = "", start: u64 }
+
+pub struct Scope { locals: Map<str, Local>, single: bool, class: str }
+
+/// The names of the method's variables.
+pub fn Scope.names(s: Scope) -> Vec<str> { let out: Vec<str> = []; for n in s.locals.keys_view() { out.push(n.clone()) }; out }
+
+fn starts(c: bflog.ruby.Code, i: u64) -> u8 { c.src.byte(c.t[i].start) }
+fn joined(c: bflog.ruby.Code, i: u64) -> bool { i > 0 && i < c.t.len() && c.t[i].start == c.t[i - 1].end }
+fn is_dotted(c: bflog.ruby.Code, n: u64) -> bool { n > 1 && c.is_dot(n - 1) }
+
+/// The constant that ends at token `e`, as it is written, and its first token.
+fn constant(c: bflog.ruby.Code, e: u64) -> (str, u64) {
+    if !c.is_name(e) || !bflog.lex.is_upper(starts(c, e)) || is_dotted(c, e) { return ("", e) }
+    let j = e
+    while j > 1 && c.code(j - 1) == 0x3A3A && joined(c, j - 1) && c.is_name(j - 2) && bflog.lex.is_upper(starts(c, j - 2)) { j -= 2 }
+    if j > 0 && c.code(j - 1) == 0x3A3A && !(j > 1 && joined(c, j - 1) && c.is_name(j - 2)) { j -= 1 }
+    (c.src[c.t[j].start..c.t[e].end].clone(), j)
+}
+
+fn first_of(path: str) -> str { let p = if path.starts_with("::") { path[2..path.len()] } else { path }; p[0..p.find("::") ?? p.len()].clone() }
+
+/// The name of the method that takes the block or the arguments which open at token `o`, or `NONE`.
+fn taker(c: bflog.ruby.Code, o: u64) -> u64 {
+    if o == 0 { return NONE }
+    let k = o - 1
+    if c.code(k) == 41 && c.mate[k] != NONE && c.mate[k] > 0 { k = c.mate[k] - 1 }
+    if c.is_name(k) && !c.is_label(k) && !bflog.lex.one_of(["return", "and", "or", "not", "in", "then"], c.word(k)) { k } else { NONE }
+}
+
+/// What the value that ends at token `e` is.
+fn value(c: bflog.ruby.Code, s: Scope, e: u64, depth: u64) -> Value {
+    let x = c.t[e]
+    if depth > 60 { return Value { origin: .Other, start: e } }
+    if x.kind == bflog.lex.Kind.Number { return Value { origin: .Fresh, start: e } }
+    if x.kind == bflog.lex.Kind.Text {
+        let j = e
+        while j > 0 && c.t[j].kind == bflog.lex.Kind.Text && starts(c, j) == '}' { let k = j - 1; while k > 0 && c.mate[k] != j { k -= 1 }; if c.mate[k] != j { break }; j = k }
+        return Value { origin: .Fresh, start: j }
+    }
+    let m = c.mate[e]
+    if (x.code == 41 || x.code == 93 || x.code == 125) && m != NONE && m < e {
+        if x.code == 41 {
+            if m > 0 && joined(c, m) && c.is_name(m - 1) { return called(c, s, m - 1, depth + 1) }
+            return Value { origin: if e > m + 1 { value(c, s, e - 1, depth + 1).origin } else { .Fresh }, start: m }
+        }
+        if x.code == 93 {
+            let after = m > 0 && joined(c, m) && (c.is_name(m - 1) || starts(c, m - 1) == '@' || starts(c, m - 1) == '$' || c.code(m - 1) == 41 || c.code(m - 1) == 93)
+            if !after { return Value { origin: .Fresh, start: m } }
+            let v = value(c, s, m - 1, depth + 1)
+            return Value { origin: v.origin, start: v.start }
+        }
+        let k = taker(c, m)
+        return if k == NONE { Value { origin: .Fresh, start: m } } else { called(c, s, k, depth + 1) }
+    }
+    if x.kind == bflog.lex.Kind.End {
+        let .Some(o) = c.shuts.lookup(e) else { return Value { origin: .Other, start: e } }
+        let k = if c.t[o].kind == bflog.lex.Kind.Do { taker(c, o) } else { NONE }
+        return if k == NONE { Value { origin: .Other, start: o } } else { called(c, s, k, depth + 1) }
+    }
+    if starts(c, e) == '@' && !is_class_variable(c, e) { return Value { origin: if s.single { .Other } else { .Mine }, start: e } }
+    if c.is_name(e) { return called(c, s, e, depth + 1) }
+    Value { origin: .Other, start: e }
+}
+
+fn is_class_variable(c: bflog.ruby.Code, i: u64) -> bool { c.word(i).starts_with("@@") }
+
+/// What the name at token `n` stands for: a variable, a constant, or the result of a call.
+fn called(c: bflog.ruby.Code, s: Scope, n: u64, depth: u64) -> Value {
+    let w = c.word(n)
+    if !is_dotted(c, n) {
+        if w == "new" && s.single { return Value { origin: .Fresh, class: s.class.clone(), start: n } }
+        if w == "self" { return Value { origin: if s.single { .Other } else { .Same }, start: n } }
+        if s.locals.lookup(w) is .Some(l) { return Value { origin: l.origin, class: l.class.clone(), start: n } }
+        if bflog.lex.one_of(MAKERS, w) || w == "nil" || w == "true" || w == "false" { return Value { origin: .Fresh, start: n } }
+        if bflog.lex.is_upper(starts(c, n)) { let (_, from) = constant(c, n); return Value { origin: .Other, start: from } }
+        return Value { origin: if s.single || s.class.len() == 0 { .Other } else { .Mine }, start: n }
+    }
+    if w == "new" { let (class, from) = constant(c, n - 2); if class.len() > 0 { return Value { origin: .Fresh, class: move class, start: from } } }
+    let v = value(c, s, n - 2, depth + 1)
+    if w == "new" || bflog.lex.one_of(COPIES, w) { return Value { origin: .Fresh, start: v.start } }
+    if bflog.lex.one_of(KEEPS, w) { return v }
+    let o: bflog.purity.Origin = if v.origin == bflog.purity.Origin.Same { .Mine } else if v.origin == bflog.purity.Origin.Passed { .Passed } else if v.origin == bflog.purity.Origin.Fresh && w == "fetch" { .Fresh } else { .Other }
+    Value { origin: o, start: v.start }
+}
+
+/// An element of a value: one of a new list may still belong to others.
+fn element(o: bflog.purity.Origin) -> bflog.purity.Origin { if o == bflog.purity.Origin.Passed { .Passed } else { .Other } }
+
+/// What the expression in `from..to` gives.
+fn result(c: bflog.ruby.Code, s: Scope, from: u64, to: u64) -> Value {
+    if from >= to { return Value { origin: .Fresh, start: from } }
+    // `a ? b : c` is one of two, `a && b` the last.
+    let ask = c.top(from, to, [63], "")
+    if ask.len() > 0 {
+        let other = c.top(ask[0] + 1, to, [58], "")
+        if other.len() == 0 { return Value { origin: .Other, start: from } }
+        return Value { origin: bflog.purity.either(result(c, s, ask[0] + 1, other[0]).origin, result(c, s, other[0] + 1, to).origin), start: from }
+    }
+    let parts = c.top(from, to, [bflog.lex.OR], "or")
+    if parts.len() == 0 { return single(c, s, from, to) }
+    parts.push(to)
+    let out = Value { origin: .Fresh, start: from }
+    let at = from
+    for p in parts { if at < p { let v = single(c, s, at, p); out.origin = bflog.purity.either(out.origin, v.origin) }; at = p + 1 }
+    out
+}
+
+fn single(c: bflog.ruby.Code, s: Scope, from: u64, to: u64) -> Value {
+    let ands = c.top(from, to, [bflog.lex.AND], "and")
+    if ands.len() > 0 { return if ands[ands.len() - 1] + 1 < to { single(c, s, ands[ands.len() - 1] + 1, to) } else { Value { origin: .Other, start: from } } }
+    let j = from
+    let k = c.t[j].kind
+    if c.code(j) == 33 || c.code(j) == 45 || c.code(j) == 43 || c.code(j) == bflog.lex.THIN_ARROW { return Value { origin: .Fresh, start: from } }
+    if k == bflog.lex.Kind.If || k == bflog.lex.Kind.Switch || k == bflog.lex.Kind.Try || k == bflog.lex.Kind.Loop { return Value { origin: .Other, start: from } }
+    if c.code(j) == 42 || c.code(j) == 0x2A2A || c.code(j) == 38 || c.code(j) == 0x3A3A { j += 1 }
+    let next = c.past(j)
+    while next < to {
+        if c.is_dot(next) || c.code(next) == 0x3A3A { if next + 1 >= to { break }; j = next + 1; next = c.past(j); continue }
+        if ((c.code(next) == 40 || c.code(next) == 91) && joined(c, next)) || (c.code(next) == 123 && c.mate[next] != NONE) || c.t[next].kind == bflog.lex.Kind.Do { j = next; next = c.past(next); continue }
+        break
+    }
+    if next >= to { return value(c, s, to - 1, 0) }
+    let x = c.t[next]
+    if x.kind == bflog.lex.Kind.Op && x.code != 91 && x.code != 38 && x.code != 58 { return Value { origin: .Fresh, start: from } }
+    // `a b, c`
+    if c.is_name(j) { return called(c, s, j, 0) }
+    Value { origin: .Other, start: from }
+}
+
+fn set(mut s: Scope, name: str, origin: bflog.purity.Origin, move class: str) {
+    if s.locals.remove(name) is .Some(old) {
+        let same = old.class == class
+        s.locals.insert(name.clone(), Local { origin: bflog.purity.either(old.origin, origin), class: if same { move class } else { "" } })
+        return
+    }
+    s.locals.insert(name.clone(), Local { origin, class: move class })
+}
+
+/// Whether token `i` is a word that can be a local variable where it is set.
+fn is_local(c: bflog.ruby.Code, i: u64) -> bool { c.is_name(i) && !is_dotted(c, i) && !bflog.lex.is_upper(starts(c, i)) }
+
+/// The variables of a method, whose body and `rescue` end at token `to` and whose `def` is at token `head`.
+pub fn scope_of(c: bflog.ruby.Code, m: bflog.ruby.Method, head: u64, to: u64, single: bool) -> Scope {
+    let s = Scope { locals: Map.new(), single, class: m.class.clone() }
+    let (_, next) = bflog.calls.header(c.src, c.t.view_of(), head)
+    for i in next..m.from { if is_local(c, i) { set(mut s, c.word(i), .Passed, "") } }
+    let i = m.from
+    // The statement or part of one at `i` that no `if`, block or bracket holds.
+    let top = i
+    while i < to {
+        let k = c.code(i)
+        while top < i { top = c.past(top) }
+        if bflog.calls.sets(k) && i > 0 {
+            let (names, several) = bflog.calls.assigned(c.src, c.t.view_of(), c.mate.view_of(), i)
+            if several { for n in names { if is_local(c, n) && !c.is_dot(n + 1) && c.code(n + 1) != 91 { set(mut s, c.word(n), .Other, "") } } }
+            else if is_local(c, i - 1) {
+                if k == 61 || k == bflog.lex.OR_SET { let end = c.statement_end(i + 1, to); let v = result(c, s, i + 1, end); let class = v.class.clone(); if k == 61 && top == i && takes_place(c, m.from, i, end) { let _ = s.locals.remove(c.word(i - 1)) }; set(mut s, c.word(i - 1), v.origin, move class) }
+                else { set(mut s, c.word(i - 1), .Fresh, "") }
+            }
+        }
+        // `{ |a, (b, c)|`
+        if k == 124 && i > 0 && (c.code(i - 1) == 123 || c.t[i - 1].kind == bflog.lex.Kind.Do) {
+            let names: Vec<u64> = []
+            let j = i + 1
+            while j < to && c.code(j) != 124 { if is_local(c, j) { names.push(j) }; j += 1 }
+            given(c, mut s, i - 1, names.view_of())
+            i = j
+            // The file can end here.
+            if i >= to { break }
+        }
+        if k == bflog.lex.THIN_ARROW { let end = bflog.calls.parameters_end(c.t.view_of(), c.mate.view_of(), i + 1, true); for j in i + 1..std.num.min(end, to) { if is_local(c, j) { set(mut s, c.word(j), .Other, "") } } }
+        if k == bflog.lex.FAT_ARROW && i + 1 < to && is_local(c, i + 1) && is_rescue(c, i) { set(mut s, c.word(i + 1), .Fresh, "") }
+        if c.t[i].kind == bflog.lex.Kind.Loop && c.word(i) == "for" { let j = i + 1; while j < to && c.word(j) != "in" { if is_local(c, j) { set(mut s, c.word(j), .Other, "") }; j += 1 } }
+        i += 1
+    }
+    s
+}
+
+/// Whether the `=` at token `i` always runs, and before any other use of its variable: `a = a.dup`.
+fn takes_place(c: bflog.ruby.Code, from: u64, i: u64, end: u64) -> bool {
+    let w = c.word(i - 1)
+    for j in from..i - 1 { if c.word(j) == w { return false } }
+    for j in i + 1..std.num.min(end + 1, c.t.len()) { if c.t[j].kind == bflog.lex.Kind.If && !c.t[j].first { return false } }
+    true
+}
+
+/// Whether the `=>` at token `i` names what a `rescue` caught.
+fn is_rescue(c: bflog.ruby.Code, i: u64) -> bool {
+    let j = i
+    while j > 0 && !c.t[j].first { if c.t[j].kind == bflog.lex.Kind.Catch { return true }; j -= 1 }
+    c.t[j].kind == bflog.lex.Kind.Catch
+}
+
+/// Sets the parameters `names` of the block that opens at token `o`.
+fn given(c: bflog.ruby.Code, mut s: Scope, o: u64, names: [u64]) {
+    let k = taker(c, o)
+    let w = if k == NONE { "" } else { c.word(k) }
+    let on = if k != NONE && is_dotted(c, k) { value(c, s, k - 2, 0) } else { Value { origin: .Other, start: o } }
+    let from = on.origin
+    let class = on.class.clone()
+    for n in 0..names.len {
+        let first = n == 0
+        let last = n + 1 == names.len
+        let args = k != NONE && c.code(k + 1) == 40 && joined(c, k + 1) && c.mate[k + 1] != NONE
+        if (w == "tap" || w == "then" || w == "yield_self") && first { set(mut s, c.word(names[n]), from, class.clone()); continue }
+        if w == "new" { set(mut s, c.word(names[n]), .Fresh, ""); continue }
+        if args && ((w == "each_with_object" || w == "with_object") && last || (w == "inject" || w == "reduce") && first) { let v = result(c, s, k + 2, c.mate[k + 1]); set(mut s, c.word(names[n]), v.origin, ""); continue }
+        set(mut s, c.word(names[n]), element(from), "")
+    }
+}
+
+/// Whether what follows the name at token `n` is an argument: `a b`, `a :b`.
+fn takes_more(c: bflog.ruby.Code, n: u64, to: u64) -> bool {
+    let i = n + 1
+    if i >= to || c.t[i].first || joined(c, i) { return false }
+    let k = c.t[i].kind
+    if k == bflog.lex.Kind.Number || k == bflog.lex.Kind.Text || (k == bflog.lex.Kind.Name) { return true }
+    (c.is_name(i) && !bflog.lex.one_of(["and", "or", "then", "in"], c.word(i))) || c.code(i) == bflog.lex.THIN_ARROW || ((c.code(i) == 91 || c.code(i) == 42 || c.code(i) == 38 || c.code(i) == 0x3A3A) && !joined(c, i + 1) == (c.code(i) == 91))
+}
+
+/// Where the arguments of the call at token `n` are, or an empty range.
+pub fn arguments(c: bflog.ruby.Code, n: u64, to: u64) -> (u64, u64) {
+    if c.code(n + 1) == 40 && joined(c, n + 1) && c.mate[n + 1] != NONE { return (n + 2, c.mate[n + 1]) }
+    if takes_more(c, n, to) { (n + 1, c.statement_end(n + 1, to)) } else { (n + 1, n + 1) }
+}
+
+/// Where the arguments in `from..to` come from, taken together.
+fn passed(c: bflog.ruby.Code, s: Scope, from: u64, to: u64) -> bflog.purity.Origin {
+    let out: bflog.purity.Origin = .Fresh
+    if from >= to { return out }
+    let at = from
+    for e in bflog.calls.cuts(c.t.view_of(), c.mate.view_of(), from, to) {
+        let i = if at < e && c.is_label(at) { at + 2 } else { at }
+        at = e + 1
+        if i >= e { continue }
+        let v = result(c, s, i, e)
+        // A constant is no variable that others may change.
+        if bflog.lex.is_upper(starts(c, i)) && v.start == i && constant(c, e - 1).0.len() > 0 { continue }
+        out = bflog.purity.either(out, if v.origin == bflog.purity.Origin.Same { .Mine } else { v.origin })
+    }
+    out
+}
+
+/// The first word of a name: `update` in `update_all!`.
+fn verb(name: str) -> str { name[0..name.find("_") ?? name.len()].clone() }
+
+struct Line { unit: bflog.purity.Unit, scope: Scope, memo: Map<str, bool>, to: u64 }
+
+/// Notes what the call of the name at token `n` does.
+fn call(c: bflog.ruby.Code, mut l: Line, n: u64) {
+    let w = c.word(n)
+    let line = c.t[n].line
+    let dotted = is_dotted(c, n)
+    let (from, to) = arguments(c, n, l.to)
+    let with = passed(c, l.scope, from, to)
+    if !dotted {
+        if w == "puts" || w == "print" || w == "p" || w == "logger" || w == "log" || w == "warn" { l.unit.notes |= bflog.purity.LOGS; return }
+        if w == "rand" { l.unit.notes |= bflog.purity.CLOCK; return }
+        if w == "super" { l.unit.calls.push(bflog.purity.Call { how: .Same, name: "super", line, on: .Same, with }); return }
+        if bflog.lex.one_of(RESERVED, w) || bflog.lex.is_upper(starts(c, n)) { return }
+        on_self(mut l, w, line, with, from == to)
+        return
+    }
+    let (on, _) = constant(c, n - 2)
+    if on.len() > 0 { on_constant(c, mut l, n, on, with); return }
+    let v = value(c, l.scope, n - 2, 0)
+    // `self.a`, in a method of the class too.
+    if v.origin == bflog.purity.Origin.Same || c.word(n - 2) == "self" { on_self(mut l, w, line, with, from == to); return }
+    if is_logger(c, n) || (bflog.lex.one_of(LOGGERS, w) && says_logger(c, n)) { l.unit.notes |= bflog.purity.LOGS; return }
+    if w == "ago" || w == "from_now" { l.unit.notes |= bflog.purity.CLOCK; return }
+    if v.class.len() > 0 && !bflog.lex.one_of(VALUES, w) { l.unit.calls.push(bflog.purity.Call { how: .Object, name: w.clone(), class: v.class.clone(), line, on: v.origin, with, hint: if bflog.lex.one_of(REACHES, w) || (bflog.lex.one_of(VERBS, verb(w)) && !bflog.lex.one_of(PLAIN, first_of(v.class))) { bflog.purity.OUTSIDE } else { 0u64 }, sure: bflog.lex.one_of(REACHES, w) }); return }
+    if bflog.lex.one_of(SENDERS, w) && from < to && c.t[from].kind == bflog.lex.Kind.Text && starts(c, from) == ':' { by_name(mut l, bflog.calls.named(c.src, c.t.view_of(), from), line, v.origin); return }
+    // A block that was passed does what the caller has it do.
+    if w == "call" && v.origin == bflog.purity.Origin.Passed && v.start == n - 2 { return }
+    if bflog.lex.one_of(VALUES, w) { return }
+    if bflog.lex.one_of(MUTATORS, w) || w == "delete" || w == "set" {
+        // `a.push(b: 1)` and `a.delete` are the database's, `a.push(1)` and `a.delete(1)` a list's.
+        let stored = (w == "delete" && from == to) || ((w == "push" || w == "set") && from < to && c.is_label(from))
+        if stored && v.origin != bflog.purity.Origin.Fresh { l.unit.act(bflog.purity.OUTSIDE, line, move w) } else { l.unit.write(v.origin, line, move w) }
+        return
+    }
+    let noun = from == to && bflog.lex.one_of(NOUNS, w) && c.code(n + 1) != 40 && c.code(n + 1) != 123 && !(n + 1 < c.t.len() && c.t[n + 1].kind == bflog.lex.Kind.Do)
+    if bflog.lex.one_of(REACHES, w) && !noun { if v.origin == bflog.purity.Origin.Fresh && w == "update" { l.unit.changes += 1 } else { l.unit.act(bflog.purity.OUTSIDE, line, move w) }; return }
+    if bflog.lex.one_of(LISTS, w) {
+        // A list made here is no query.
+        if v.origin != bflog.purity.Origin.Fresh { l.unit.calls.push(bflog.purity.Call { how: .Method, name: move w, line, on: v.origin, with, common: true }) }
+        return
+    }
+    let list = c.code(n - 2) == 93 && c.mate[n - 2] != NONE && !(c.mate[n - 2] > 0 && joined(c, c.mate[n - 2]) && c.is_name(c.mate[n - 2] - 1))
+    if v.origin == bflog.purity.Origin.Fresh && (w == "message" || c.code(n - 2) == 125 || list) { return }
+    let held = c.word(n - 2)
+    let link = held[if held.starts_with("@") { 1 } else { 0 }..held.len()]
+    let reaches = (bflog.lex.one_of(LINKS, link) || link.ends_with("_client")) && (w == "request" || w == "query" || w == "execute" || bflog.lex.one_of(VERBS, verb(w)))
+    l.unit.calls.push(bflog.purity.Call { how: .Method, name: move w, line, on: if v.origin == bflog.purity.Origin.Mine { .Other } else { v.origin }, with, hint: if reaches { bflog.purity.OUTSIDE } else { 0u64 } })
+}
+
+/// Notes the call of `w` on the object itself, `bare` if it has no arguments.
+fn on_self(mut l: Line, w: str, line: u64, with: bflog.purity.Origin, bare: bool) {
+    if w == "new" && l.unit.single { l.unit.calls.push(bflog.purity.Call { how: .New, name: "new", class: l.unit.class.clone(), line, on: .Fresh, with, sure: true }); return }
+    let reaches = bflog.lex.one_of(REACHES, w)
+    let held = !l.unit.single && (bflog.lex.one_of(FRAMEWORK, w) || w.ends_with("_was") || w.ends_with("_changed?"))
+    // A class is asked for records. An object holds most values that go without arguments.
+    let hint = if reaches || (l.unit.single && bflog.lex.one_of(QUERIES, w)) { bflog.purity.OUTSIDE } else if held || (bare && !w.ends_with("!") && l.unit.class.len() > 0) { bflog.purity.READS } else { 0u64 }
+    l.unit.calls.push(bflog.purity.Call { how: .Same, name: w.clone(), line, on: .Same, with, hint, sure: reaches || held })
+}
+
+/// Whether the call at token `n` is on a logger: `logger.info`, `Rails.logger.info`, `@logger.info`.
+fn is_logger(c: bflog.ruby.Code, n: u64) -> bool { let on = c.word(n - 2); on == "logger" || on == "@logger" || on == "log" || on == "@log" }
+
+fn says_logger(c: bflog.ruby.Code, n: u64) -> bool {
+    let low = std.text.lower(c.word(n - 2))
+    if low.contains("logger") || low.contains("metric") || low.contains("statsd") { return true }
+    // `logger.with_fields(a: 1).info`
+    let e = n - 2
+    while c.code(e) == 41 && c.mate[e] != NONE && c.mate[e] > 2 { let k = c.mate[e] - 1; if !is_dotted(c, k) { return c.word(k) == "log" || c.word(k) == "logger" }; if is_logger(c, k) || bflog.lex.one_of(LOG_CONSTANTS, constant(c, k - 2).0) { return true }; e = k - 2 }
+    false
+}
+
+/// Whether a constant is named like a value, `NAMES`, and not like a class.
+fn is_loud(name: str) -> bool {
+    let d: [u8] = name
+    for b in d { if b >= 'a' && b <= 'z' { return false } }
+    name.len() > 1
+}
+
+fn on_constant(c: bflog.ruby.Code, mut l: Line, n: u64, on: str, with: bflog.purity.Origin) {
+    let w = c.word(n)
+    let line = c.t[n].line
+    let first = first_of(on)
+    if bflog.lex.one_of(LOG_CONSTANTS, first) || bflog.lex.one_of(LOG_CONSTANTS, on) || (bflog.lex.one_of(LOG_CONSTANTS, bflog.purity.own(on)) && !bflog.lex.one_of(REACHES, w)) { l.unit.notes |= bflog.purity.LOGS; return }
+    if bflog.lex.one_of(CLOCKS, on) { if bflog.lex.one_of(NOWS, w) || first == "SecureRandom" || first == "Random" { l.unit.notes |= bflog.purity.CLOCK }; return }
+    if on == "Rails" {
+        if w == "logger" { return }
+        if w == "cache" { l.unit.act(bflog.purity.OUTSIDE, line, "Rails.cache") } else { l.unit.act(bflog.purity.AROUND, line, "Rails.$w") }
+        return
+    }
+    if on == "Thread" { if w == "current" { l.unit.act(bflog.purity.AROUND, line, "Thread.current") } else { l.unit.act(bflog.purity.OUTSIDE, line, "Thread.$w") }; return }
+    if on == "ENV" { if w == "delete" || bflog.lex.one_of(MUTATORS, w) { l.unit.act(bflog.purity.SHARED, line, "ENV.$w") } else { l.unit.act(bflog.purity.AROUND, line, "ENV") }; return }
+    if w == "new" && first != "Tempfile" && first != "TCPSocket" && first != "File" { l.unit.calls.push(bflog.purity.Call { how: .New, name: "$on.new", class: on.clone(), line, on: .Fresh, with, sure: bflog.lex.one_of(PLAIN, first) || on.ends_with("Error") }); return }
+    if is_loud(bflog.purity.own(on)) && !bflog.lex.one_of(REACHING, first) && !bflog.lex.one_of(PLAIN, first) {
+        // `NAMES.fetch(a)`
+        if bflog.lex.one_of(MUTATORS, w) || w == "delete" { l.unit.act(bflog.purity.SHARED, line, "$on.$w"); return }
+        if bflog.lex.one_of(LISTS, w) || bflog.lex.one_of(VALUES, w) { l.unit.calls.push(bflog.purity.Call { how: .Class, name: move w, class: on.clone(), line, on: .Other, with, sure: true }); return }
+    }
+    let calculates = bflog.lex.one_of(PLAIN, first) && !bflog.lex.one_of(LOADERS, w)
+    let reaches = !calculates && ((bflog.lex.one_of(REACHING, first) && !bflog.lex.one_of(PATHS, w)) || bflog.lex.one_of(REACHES, w) || bflog.lex.one_of(LOADERS, w))
+    if first == "Process" && w == "clock_gettime" { l.unit.notes |= bflog.purity.CLOCK; return }
+    if first == "File" && bflog.lex.one_of(PATHS, w) { return }
+    let likely = !calculates && (bflog.lex.one_of(QUERIES, w) || bflog.lex.one_of(VERBS, verb(w)))
+    l.unit.calls.push(bflog.purity.Call { how: .Class, name: "$w", class: on.clone(), line, on: .Other, with, hint: if reaches || likely { bflog.purity.OUTSIDE } else { 0u64 }, sure: reaches || calculates || bflog.lex.one_of(["name", "class", "to_s", "instance_method", "instance_methods", "const_get", "table_name", "collection_name", "model_name"], w) })
+}
+
+/// Notes the change to what stands before token `i`: a variable, `a.b`, `a[b]` or several of them.
+fn assign(c: bflog.ruby.Code, mut l: Line, i: u64) {
+    let op = c.code(i)
+    let e = i - 1
+    while true {
+        let line = c.t[e].line
+        let start = e
+        let first = starts(c, e)
+        if c.code(e) == 93 && c.mate[e] != NONE && c.mate[e] > 0 && c.mate[e] < e {
+            let v = value(c, l.scope, c.mate[e] - 1, 0)
+            start = v.start
+            if c.src[c.t[c.mate[e] - 1].start..c.t[c.mate[e] - 1].end] == "ENV" { l.unit.act(bflog.purity.SHARED, line, "ENV[]=") }
+            else { l.unit.write(v.origin, line, "${c.word(c.mate[e] - 1)}[]=") }
+        } else if first == '$' || c.word(e).starts_with("@@") { l.unit.act(bflog.purity.SHARED, line, "${c.word(e)} =") }
+        else if first == '@' {
+            let w = c.word(e)
+            if op == bflog.lex.OR_SET || l.memo.lookup(w) is .Some(_) { l.unit.act(if l.scope.single { bflog.purity.AROUND } else { bflog.purity.READS }, line, "$w ||=") }
+            else if l.scope.single || l.unit.class.len() == 0 { l.unit.act(bflog.purity.SHARED, line, "$w =") }
+            else { l.unit.write(.Mine, line, "$w =") }
+        } else if c.is_name(e) && is_dotted(c, e) {
+            let v = value(c, l.scope, e - 2, 0)
+            start = v.start
+            // A list that the object holds is its own, another object is not.
+            l.unit.write(if v.origin == bflog.purity.Origin.Mine { .Other } else { v.origin }, line, "${c.word(e)}=")
+        } else if is_local(c, e) { if op != 61 && op != bflog.lex.OR_SET { l.unit.changes += 1 } }
+        else { return }
+        // `@a, b.c = d`
+        if start < 2 || c.code(start - 1) != 44 || c.t[start].first || start <= c.statement_start(i) { return }
+        e = start - 2
+    }
+}
+
+/// Everything the method does.
+fn walk(c: bflog.ruby.Code, mut l: Line, from: u64) {
+    let seen: Map<str, bool> = Map.new()
+    for i in from..l.to { if c.word(i) == "defined?" { let j = if c.code(i + 1) == 40 { i + 2 } else { i + 1 }; if j < l.to && starts(c, j) == '@' { l.memo.insert(c.word(j), true) } } }
+    let quiet: u64 = 0
+    for i in from..l.to {
+        let x = c.t[i]
+        if x.kind == bflog.lex.Kind.Text {
+            // `each(&:save)`
+            if i > 0 && c.code(i - 1) == 38 && starts(c, i) == ':' { by_name(mut l, bflog.calls.named(c.src, c.t.view_of(), i), x.line, .Other) }
+            // `ls` and %x(ls)
+            if starts(c, i) == '`' || c.src[x.start..x.end].starts_with("%x") { l.unit.act(bflog.purity.OUTSIDE, x.line, "a command") }
+            continue
+        }
+        if i < quiet { continue }
+        if bflog.calls.sets(x.code) && i > from && !(c.code(i - 1) == 124) { assign(c, mut l, i); continue }
+        if x.code == 0x3C3C && i > from && c.t[i - 1].kind != bflog.lex.Kind.Class && c.t[i - 1].kind != bflog.lex.Kind.Number && !x.first { let v = value(c, l.scope, i - 1, 0); l.unit.write(v.origin, x.line, "<<"); continue }
+        if x.kind != bflog.lex.Kind.Name && x.kind != bflog.lex.Kind.Word { continue }
+        let b = starts(c, i)
+        if b == '@' || b == '$' {
+            let w = c.word(i)
+            // Set, not read.
+            if c.code(i + 1) == 61 || seen.lookup(w) is .Some(_) { continue }
+            let anyone = b == '$' || w.starts_with("@@") || l.scope.single
+            if !(l.unit.is_constructor() && !anyone) { l.unit.act(if anyone { bflog.purity.AROUND } else { bflog.purity.READS }, x.line, w.clone()) }
+            seen.insert(move w, true)
+            continue
+        }
+        if !c.is_name(i) || c.is_label(i) { continue }
+        let w = c.word(i)
+        if w == "defined?" { quiet = i + 2; continue }
+        if w == "ENV" && c.code(i + 1) == 91 { l.unit.act(bflog.purity.AROUND, x.line, "ENV"); continue }
+        let dotted = is_dotted(c, i)
+        if !dotted && (i > 0 && c.code(i - 1) == 0x3A3A || l.scope.locals.lookup(w) is .Some(_) && c.code(i + 1) != 40) { continue }
+        // `a.b = c`
+        if dotted && bflog.calls.sets(c.code(i + 1)) && c.code(i + 1) == 61 { continue }
+        call(c, mut l, i)
+    }
+}
+
+/// Notes the call of the method `name` on something that comes from `on`: `each(&:save)`, `a.try(:save)`.
+fn by_name(mut l: Line, move name: str, line: u64, on: bflog.purity.Origin) {
+    if name.len() == 0 || bflog.lex.one_of(VALUES, name) || bflog.lex.one_of(LISTS, name) { return }
+    if bflog.lex.one_of(MUTATORS, name) { l.unit.write(on, line, move name); return }
+    if name == "delete" || (bflog.lex.one_of(REACHES, name) && !bflog.lex.one_of(NOUNS, name)) { l.unit.act(bflog.purity.OUTSIDE, line, move name); return }
+    l.unit.calls.push(bflog.purity.Call { how: .Method, name: move name, line, on: if on == bflog.purity.Origin.Mine { .Other } else { on } })
+}
+
+/// The fields that classes declare: `field :a`, `attr_reader :b, :c`.
+fn fields(c: bflog.ruby.Code, mut out: bflog.purity.Part) {
+    for i in 0..c.t.len() {
+        if !c.t[i].first || !c.is_name(i) { continue }
+        let w = c.word(i)
+        let kind: bflog.purity.Field = if bflog.lex.one_of(FIELDS, w) { .Plain } else if w == "has_many" || w == "has_and_belongs_to_many" { .Scope } else if bflog.lex.one_of(RELATIONS, w) { .Relation } else if w == "scope" { .Scope } else { continue }
+        let .Some(k) = c.class_of(i) else { continue }
+        let end = c.statement_end(i, c.regions[c.place[i]].to)
+        let j = if c.code(i + 1) == 40 { i + 2 } else { i + 1 }
+        while j < end {
+            let name = if c.t[j].kind == bflog.lex.Kind.Text { bflog.calls.named(c.src, c.t.view_of(), j) } else { "" }
+            if w == "belongs_to" { out.fields.push((c.classes[k].name.clone(), "${name}_id", .Plain)) }
+            if name.len() > 0 { out.fields.push((c.classes[k].name.clone(), move name, kind)) }
+            if kind != bflog.purity.Field.Plain || w == "field" { break }
+            j = c.past(j)
+        }
+    }
+}
+
+/// The classes of a file and the fields they declare, without methods.
+pub fn declared(c: bflog.ruby.Code) -> bflog.purity.Part {
+    let out = bflog.purity.Part {}
+    for k in c.classes {
+        let parents: Vec<str> = []
+        for p in k.parents { parents.push(p.clone()) }
+        for p in k.mixins { parents.push(p.clone()) }
+        out.kin.push(bflog.purity.Kin { name: k.name.clone(), parents: move parents })
+    }
+    fields(c, mut out)
+    out
+}
+
+pub fn read(src: str, lang: bflog.lex.Lang, path: str) -> bflog.purity.Part {
+    let c = bflog.ruby.read(src, lang)
+    let r = bflog.scan.scan(src, lang, 0, NONE)
+    let at: Map<u64, u64> = Map.new()
+    for k in 0..r.extents.len() { at.insert(r.extents[k].start, k) }
+    let out = declared(c)
+    // `class_methods do`
+    let shared: Vec<(u64, u64)> = []
+    for i in 0..c.t.len() { if c.word(i) == "class_methods" && i + 1 < c.t.len() && c.t[i + 1].kind == bflog.lex.Kind.Do { if c.opened.lookup(i + 1) is .Some(g) { shared.push((i, c.regions[g].to)) } } }
+    for m in c.methods {
+        let head = c.regions[m.area].open
+        let .Some(k) = at.lookup(head) else { continue }
+        let f: view bflog.scan.Func = r.funcs[k]
+        // With its `rescue`, which is not in `m.to`.
+        let end = std.num.max(m.to, std.num.min(r.extents[k].end, c.t.len()))
+        let single = m.own
+        for (from, to) in shared { if head > from && head < to { single = true } }
+        let unit = bflog.purity.Unit { path: path.clone(), class: m.class.clone(), name: m.name.clone(), single, line: f.line, end_line: f.end_line, lines: f.code_lines, decisions: f.cyclomatic - 1 }
+        let l = Line { unit: move unit, scope: scope_of(c, m, head, end, single), memo: Map.new(), to: end }
+        walk(c, mut l, m.from)
+        let Line { unit: done, scope: _, memo: _, to: _ } = move l
+        out.units.push(move done)
+    }
+    out
+}

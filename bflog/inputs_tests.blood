@@ -1,0 +1,605 @@
+namespace bflog.tests.inputs
+
+/// Every risk as `line what: why`, in the order of the files. `!` marks those that a missing value is enough for.
+fn risks(move files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    let read: Vec<(str, Option<str>)> = []
+    for (path, text) in move files { read.push((move path, .Some(move text))) }
+    let out: Vec<str> = []
+    for r in bflog.inputs.find(bflog.sort_files(move read)).risks { out.push("${r.line}${if r.likely { "!" } else { "" }} ${r.what}: ${r.why}") }
+    std.text.join(out, "; ")
+}
+
+/// The same for the lines of one method, counted from 1.
+fn within(body: str) -> str needs { std.tasks.Tasks } { risks([("a.rb", "class AController; def b\n$body\nend; end\n")]) }
+
+/// Only the lines, for tests of what is checked before.
+fn lines(body: str) -> str needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for r in bflog.inputs.find(bflog.sort_files([("a.rb", .Some("class AController; def b(c)\n$body\nend; end\n"))])).risks { out.push("${r.line - 1}") }
+    std.text.join(out, " ")
+}
+
+test "a method that a request value may lack is a risk" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("params[:a].strip") == "2! params[:a].strip: missing, a number, true or false, a list or an object"
+        assert within("params['a'].to_i") == "2 params[:a].to_i: true or false, a list or an object"
+        assert within("params[:a].map { |x| 1 }") == "2! params[:a].map: missing, text, a number or true or false"
+        assert within("params[:a] - [1]") == "2! params[:a] -: missing, text, true or false or an object"
+        assert within("params[:a].to_s.strip\nparams[:a].present?\nparams[:a] == 1\nparams[:id].strip\nparams.each { |k, v| k }") == ""
+    }
+}
+
+test "what is in a request value may be missing too" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("params[:a][:b]") == "2! params[:a][:b]: missing, text, a number, true or false or a list"
+        assert within("params[:a]&.first&.strip") == "2 params[:a].first: a number or true or false; 2 params[:a].first.strip: a number, true or false, a list or an object"
+        assert within("params.dig(:a, :b)") == "2 params.dig(:a, :b): text, a number, true or false or a list"
+        assert within("c = params[:a]\nd = c\nd.split(',')") == "4! d.split: missing, a number, true or false or an object"
+    }
+}
+
+test "a check before the use counts" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert lines("return unless params[:a].is_a?(String)\nparams[:a].strip") == ""
+        assert lines("params[:a].strip if params[:a].is_a?(String)\nparams[:a].strip") == "2"
+        assert lines("if params[:a].is_a?(String) && params[:a].strip == 'b'\nparams[:a].strip\nelse\nparams[:a].strip\nend") == "4"
+        assert lines("unless params[:a].is_a?(String)\nrender 1\nreturn\nend\nparams[:a].strip") == ""
+        assert lines("return if !params[:a].is_a?(String) || params[:a].empty?\nparams[:a].strip") == ""
+        assert lines("x = params[:a].is_a?(String) ? params[:a].strip : params[:a].strip") == "1"
+        assert lines("case params[:a]\nwhen String then params[:a].strip\nwhen Array\nparams[:a].map(&:to_s)\nend") == ""
+        assert lines("render(1) and return unless params[:a].is_a?(String)\nparams[:a].strip") == ""
+        assert lines("return unless %w[a b].include?(params[:a])\nparams[:a].to_sym") == ""
+        assert lines("return unless c.include?(params[:a])\nparams[:a].to_sym") == ""
+        assert lines("d = params[:a]\nd = '' unless d.is_a?(String)\nd.strip") == ""
+        assert lines("d = params[:a]\nd = d.to_s\nd.strip") == ""
+        assert lines("return unless params[:a].presence.kind_of?(Array)\nparams[:a].map { |x| 1 }") == ""
+        assert lines("return unless params[:a].to_s.start_with?('a')\nparams[:a].strip") == ""
+        assert lines("d = params[:a].to_unsafe_h.select { |k, v| v.is_a?(Hash) }\nd.map { |k, v| v[:b] }") == "1"
+        assert lines("d = params.to_unsafe_h.select { |k, v| v.is_a?(Hash) }\nd.keys") == ""
+        assert lines("!params.dig(:a, :b).nil? && params[:a][:b]") == "1"
+        assert lines("x\nif !params.dig(:a, :b).nil?\nparams[:a][:b]\nend") == "2"
+        assert lines("Array(params[:a]).map { |x| 1 }\nparams[:a].to_s.strip") == ""
+    }
+}
+
+test "a missing value that is checked leaves the other types" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("params[:a].strip if params[:a].present?") == "2 params[:a].strip: a number, true or false, a list or an object"
+        assert within("return if params[:a].blank?\nparams[:a].strip") == "3 params[:a].strip: a number, true or false, a list or an object"
+        assert within("(params[:a] || '').strip") == "2 .strip: a number, true or false, a list or an object"
+        assert within("d = params[:a] || {}\nd[:b]") == "3 d[:b]: text, a number, true or false or a list"
+    }
+}
+
+test "a block can have a call on it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert lines("x = if c then params[:a] else 1 end.d\nx.strip") == ""
+        assert lines("x = if c then params[:a] else 1 end\nx.strip") == "2"
+        assert lines("[1].each do |y| y end.d") == ""
+    }
+}
+
+test "one cause is reported once" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert lines("params[:a].strip\nparams[:a].upcase\nparams[:b].strip") == "1 3"
+        assert lines("x if params[:a].strip\nputs(params[:b].strip)\nif params[:c].strip\n1\nend\nparams[:a].strip\nparams[:b].strip\nparams[:c].strip") == "1 2 3"
+        assert lines("if c\nparams[:a].strip\nend\nparams[:a].strip") == "2 4"
+    }
+}
+
+test "a rescue around it handles the failure" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert lines("params[:a].strip\nrescue\n1") == ""
+        assert lines("begin\nparams[:a].strip\nrescue NoMethodError => e\nparams[:b].strip\nend") == "4"
+        assert lines("params[:a].strip rescue nil") == ""
+        assert lines("d = Float(params[:a].strip) rescue nil") == ""
+        assert lines("log(a: (params[:a].strip rescue nil))\nparams[:a].strip") == "2"
+        assert lines("begin\nparams[:a].strip\nrescue KeyError\n1\nend") == "2"
+    }
+}
+
+test "values are followed into the methods they are passed to" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert risks([("a.rb", "class AController\n  def b = c.look(params[:q])\nend\n"), ("d.rb", "class D\n  def look(term)\n    term.strip\n  end\nend\n")]) == "3! term.strip: missing, a number, true or false, a list or an object"
+        assert risks([("a.rb", "class AController\n  def b\n    return unless params[:q].is_a?(String)\n    c.look(params[:q])\n  end\nend\n"), ("d.rb", "class D\n  def look(term)\n    term.strip\n  end\nend\n")]) == ""
+        assert risks([("a.rb", "class AController\n  def b = D.new(params: params, e: { f: params[:g] })\nend\n"), ("d.rb", "class D\n  attr_reader :params\n  def initialize(params:, e:)\n    @params = params\n    @e = e\n  end\n  def h\n    @e[:f].strip\n    @e[:i].strip\n    @params[:j].strip\n  end\nend\n")]) == "8! @e[:f].strip: missing, a number, true or false, a list or an object; 10! @params[:j].strip: missing, a number, true or false, a list or an object"
+        assert risks([("a.rb", "class AController\n  def b = c[:d].strip\n  def c\n    params[:e]\n  end\nend\n")]) == "2! c[:d]: missing, text, a number, true or false or a list; 2! c[:d].strip: missing, a number, true or false, a list or an object"
+    }
+}
+
+test "a class method, a constructor and a module's method are found" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let bad = "missing, a number, true or false, a list or an object"
+        assert risks([("a.rb", "class AController\n  def b = D.look(params)\nend\n"), ("d.rb", "class D\n  def self.look(a) = new(a).go\n  def initialize(a) = @a = a\n  def go = @a[:q].strip\nend\n")]) == "4! @a[:q].strip: $bad"
+        assert risks([("a.rb", "class AController\n  def b = D.look(params)\nend\n"), ("d.rb", "class D\n  def c = 1\nend\n"), ("e.rb", "module E\n  module ClassMethods\n    def look(a) = a[:q].strip\n  end\nend\n")]) == "3! a[:q].strip: $bad"
+        assert risks([("a.rb", "module A\n  def b(request) = request.params[:q].strip\nend\n")]) == "2! request.params[:q].strip: $bad"
+    }
+}
+
+test "the name of the receiver says which of two methods it is" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let two = "class Volume\n  def look(a) = a.strip\nend\nclass Shelf\n  def look(b) = b.upcase\nend\n"
+        assert risks([("a.rb", "class AController\n  def b = @volume.look(params[:q])\nend\n"), ("d.rb", two.clone())]) == "2! a.strip: missing, a number, true or false, a list or an object"
+        assert risks([("a.rb", "class AController\n  def b = thing.look(params[:q])\nend\n"), ("d.rb", two)]) == ""
+    }
+}
+
+test "merged objects have the keys of both" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("a = params.permit(:c).to_h.merge(params.slice(:d))\na[:c].strip\na[:d].strip") == "3! a[:c].strip: missing, a number or true or false; 4! a[:d].strip: missing, a number, true or false, a list or an object"
+        assert within("a = params.merge(c: 'x')\na[:c].strip") == ""
+    }
+}
+
+test "a module gets a value from the classes that have it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert risks([("a.rb", "class AController\n  def b = key.strip\nend\n"), ("c.rb", "class CController\n  def key = params[:c]\nend\n")]) == ""
+        assert risks([("a.rb", "module A\n  def b = key.strip\nend\n"), ("c.rb", "class CController\n  def key = params[:id]\nend\n"), ("d.rb", "class DController\n  def key = params[:d]\nend\n")]) == "2! key.strip: missing, a number, true or false, a list or an object"
+    }
+}
+
+test "a method of the same name without parameters is not the one that is called" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert risks([("a.rb", "class AController\n  def look = c.look(params[:q])\nend\n"), ("d.rb", "class D\n  def look(term)\n    term.strip\n  end\nend\n")]) == "3! term.strip: missing, a number, true or false, a list or an object"
+    }
+}
+
+test "entries of a list and permitted values keep what is known of them" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("return unless params[:a].is_a?(Array)\nparams[:a].each { |x| x[:b] }") == "3 x[:b]: missing, text, a number, true or false or a list"
+        assert within("c = params.permit(:a, d: [])\nc[:a].strip\nc[:d].map { |x| 1 }\nc[:e].strip") == "3! c[:a].strip: missing, a number or true or false; 4! c[:d].map: missing"
+        assert within("request.authorization.delete_prefix('a')\nrequest.path.strip") == "2! request.authorization.delete_prefix: missing"
+        assert within("request.headers['A'].split") == "2! request.headers[:A].split: missing"
+        assert within("return unless request.params[:a].is_a?(Hash)\nrequest.params[:a].each_with_object({}) { |(k, v), h| v.split }") == "3 v.split: missing, a number, true or false or an object"
+    }
+}
+
+test "a check in a callback counts for the actions" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let guard = "  def ok\n    return render(1) unless params[:a].is_a?(String)\n  end\nend\n"
+        assert risks([("a.rb", "class AController\n  before_action :ok\n  def b = params[:a].strip\n$guard")]) == ""
+        assert risks([("a.rb", "class AController\n  before_action :ok, only: [:c]\n  def b = params[:a].strip\n  def c = params[:a].strip\n$guard")]) == "3! params[:a].strip: missing, a number, true or false, a list or an object"
+    }
+}
+
+test "a method that is called on each entry counts too" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("params[:a].map(&:strip) if params[:a].is_a?(Array)") == "2 params[:a].map(&:strip): missing, a number, true or false, a list or an object"
+        assert risks([("a.rb", "class AController\n  def b\n    params.slice(:c).permit!.to_h.with_indifferent_access.transform_values(&:to_slug)\n  end\nend\n"), ("s.rb", "class String\n  def to_slug = 1\nend\n")]) == "3 .transform_values(&:to_slug): missing, a number, true or false, a list or an object"
+        assert risks([("a.rb", "class AController\n  def b = params[:c].to_slug\nend\n"), ("s.rb", "String.class_eval do\n  def to_slug = 1\nend\n")]) == "2! params[:c].to_slug: missing, a number, true or false, a list or an object"
+        assert within("params.to_h.compact.transform_values(&:strip)") == "2 .transform_values(&:strip): a number, true or false, a list or an object"
+    }
+}
+
+test "the first of a list is there more often than not" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("return unless params[:a].is_a?(Array)\nparams[:a].first.strip") == "3 params[:a].first.strip: missing, a number, true or false, a list or an object"
+    }
+}
+
+test "functions that need text get it unchecked" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("Regexp.escape(params[:a])") == "2! Regexp.escape(params[:a]): missing, a number, true or false, a list or an object"
+        assert within("Regexp.escape(params[:a].to_s)") == ""
+        assert within("URI.parse(params[:a])\nparams[:b].first if params[:b].is_a?(Hash)") == ""
+        assert within("JWT.decode(params[:a])") == "2 JWT.decode(params[:a]): a number, true or false, a list or an object"
+        assert within("File.join('a', params[:a])") == "2! File.join(params[:a]): missing, a number, true or false or an object"
+        assert within("DomainName(params[:a])") == "2! DomainName(params[:a]): missing, a number, true or false, a list or an object"
+    }
+}
+
+test "a risk is a warning if a missing value is enough, else a note" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let read: Vec<(str, Option<str>)> = [("a b.rb", .Some("class AController\n  def b\n    params[:c].strip\n    params[:d].strip if params[:d]\n  end\nend\n")), ("d.rb", .None), ("e.js", .None)]
+        let r = bflog.inputs.find(bflog.sort_files(move read))
+        let out = std.bytes.Bytes.new()
+        bflog.inputs_json(mut out, r)
+        assert out.to_str()? == "{\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"bflog\",\"version\":\"bflog/1\"}},\"results\":[{\"ruleId\":\"ruby-unchecked-input\",\"level\":\"warning\",\"message\":{\"text\":\"params[:c].strip fails if the request value is missing, a number, true or false, a list or an object\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"a%20b.rb\"},\"region\":{\"startLine\":3}}}]},{\"ruleId\":\"ruby-unchecked-input\",\"level\":\"note\",\"message\":{\"text\":\"params[:d].strip fails if the request value is a number, true or false, a list or an object\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"a%20b.rb\"},\"region\":{\"startLine\":4}}}]}],\"properties\":{\"skipped\":[\"d.rb\"]}}]}\n"
+    }
+}
+
+test "a list of permitted values may have a name" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("params.permit(a: {}).to_h[:a].keys") == "2! .keys: missing"
+        assert within("list = [:c, a: {}]\nlist << :d\nparams.permit(*list).to_h[:a].keys") == "4! .keys: missing"
+        assert within("params.permit(*LIST).to_h[:a].keys\nend\nLIST = [a: {}]\ndef z") == "2! .keys: missing"
+        assert within("params.permit(*list).to_h[:a].keys") == "2! .keys: missing, text, a number, true or false or a list"
+    }
+}
+
+test "unfinished code does not stop the run" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for end in ["def", "def self.", "def\n", "def a(", "class", "before_action"] { assert risks([("a.rb", "class AController\n  $end")]) == "" }
+    }
+}
+
+test "the same cause is told once" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert lines("c = params[:a].compact\nc.first[:b]\nc.first[:b]") == "1 2"
+        assert lines("params[:a].map { |x| x[:b] }\nparams[:a].map { |x| x.fetch(:c, []) }") == "1 1"
+        assert lines("d = params[:a].find { |x| x[:b] == 1 } || {}\nd.dig(:b)") == "1 1"
+        assert lines("params[:a].map { |x| next if c; x[:b] }\nparams[:a].map { |x| x[:c] }") == "1 1 2"
+        assert lines("params[:a].map { |x| x[:b] }\nparams[:a] = d\nparams[:a].map { |x| x[:c] }") == "1 1"
+    }
+}
+
+test "what fails in a method that was called does not fail again after it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert risks([("a.rb", "class AController\n  def b\n    return if d?\n    e[:f]\n  end\n  def d? = e[:g] == 1\n  def e = params[:e]\nend\n")]) == "6! e[:g]: missing, text, a number, true or false or a list"
+        assert risks([("a.rb", "class AController\n  def b\n    d(params[:e])\n    params[:e].strip\n  end\n  def d(x)\n    x.strip\n  end\nend\n")]) == "7! x.strip: missing, a number, true or false, a list or an object"
+        assert risks([("a.rb", "class AController\n  def b\n    d(params[:e])\n    params[:e].strip\n  end\n  def d(x)\n    return if y\n    x.strip\n  end\nend\n")]) == "4! params[:e].strip: missing, a number, true or false, a list or an object; 8! x.strip: missing, a number, true or false, a list or an object"
+        assert risks([("a.rb", "class AController\n  def b\n    d(params[:e]) rescue nil\n  end\n  def d(x)\n    x.strip\n  end\nend\n")]) == ""
+    }
+}
+
+test "a variable with the name of a method is not a call of it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert risks([("a.rb", "class AController\n  def b\n    b = D.new(params[:a].strip)\n    b.c\n  end\nend\n")]) == "3! params[:a].strip: missing, a number, true or false, a list or an object"
+    }
+}
+
+test "a callback without a name checks too" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert risks([("a.rb", "class AController\n  before_action { head :bad_request unless params[:a].is_a?(String) }\n  def b = params[:a].strip\nend\n")]) == ""
+        assert risks([("a.rb", "class AController\n  before_action only: :c do\n    head :bad_request unless params[:a].is_a?(String)\n  end\n  def b = params[:a].strip\nend\n")]) == "5! params[:a].strip: missing, a number, true or false, a list or an object"
+    }
+}
+
+test "more ways to check a value" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert lines("return unless params[:a].in?(%w[b c])\nparams[:a].to_sym") == ""
+        assert lines("return unless params[:a].in?([1, 2])\nparams[:a].to_sym") == "2"
+        assert lines("d = params[:a]\nreturn unless d.is_a?(Array) && d.all? { |e| e.is_a?(String) }\nd.map(&:strip)") == ""
+        assert lines("d = params[:a]\nreturn unless valid_list?(d)\nd.join") == ""
+        assert lines("params[:a].strip if params[:a].class == String") == ""
+        assert lines("d = params[:a]\ncase\nwhen d.blank? then 1\nwhen d.is_a?(Array) then d.select(&:present?)\nwhen d.is_a?(String) then d.split(',')\nend") == ""
+        assert lines("d = params[:a]\ncase\nwhen d.is_a?(String) then 1\nelse d.keys\nend") == "4"
+        assert lines("[:a].each { |k| params[k][:b] if params[k].respond_to?(:key?) }") == ""
+        assert lines("if (d = params[:a]).is_a?(String)\nd.strip\nend") == ""
+    }
+}
+
+test "a callback that answers the request stops it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert risks([("a.rb", "class AController\n  before_action :c\n  def b = params[:a].strip\n  def c\n    head(:bad_request) unless params[:a].is_a?(String)\n  end\nend\n")]) == ""
+        assert risks([("a.rb", "class AController\n  before_action :c\n  def b = params[:a].strip\n  def c\n    log(1) unless params[:a].is_a?(String)\n  end\nend\n")]) == "3! params[:a].strip: missing, a number, true or false, a list or an object"
+        assert risks([("a.rb", "class AController\n  def b\n    head(:bad_request) unless params[:a].is_a?(String)\n    params[:a].strip\n  end\nend\n")]) == "4! params[:a].strip: missing, a number, true or false, a list or an object"
+    }
+}
+
+test "a method of ours takes the place of a library's" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("DomainName(params[:a])") == "2! DomainName(params[:a]): missing, a number, true or false, a list or an object"
+        assert risks([("a.rb", "class AController\n  def b = DomainName(params[:a])\nend\n"), ("d.rb", "def DomainName(x)\n  1\nend\n")]) == ""
+        assert risks([("a.rb", "class AController\n  def params = { a: 1 }\n  def b = params[:a].strip\nend\n")]) == ""
+    }
+}
+
+test "a file that is cut off is still read" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for end in ["raise A if e.nil?\n    e =", "x if params[:a] ==", "case params[:a]\n    when", "c = params[:a]\n    x if c =="] {
+            assert risks([("a.rb", "class AController\n  def b\n    $end"), ("b.rb", "class BController; def c\nparams[:a].strip\nend; end\n")]) == "2! params[:a].strip: missing, a number, true or false, a list or an object"
+        }
+    }
+}
+
+/// A controller whose action `b` uses `params[:a]` as text on line 3, with `head` on line 2 and a check in `c`.
+fn guarded(head: str) -> str needs { std.tasks.Tasks } {
+    let found = risks([("a.rb", "class AController\n  $head\n  def b = params[:a].strip\n  def d = params[:a].strip\n  def c\n    head(:bad_request) unless params[:a].is_a?(String)\n  end\nend\n")])
+    let out: Vec<str> = []
+    for n in ["3", "4"] { if found.contains("$n! ") { out.push(n.clone()) } }
+    std.text.join(out, " ")
+}
+
+test "a callback counts for the actions it runs before" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert guarded("before_action :c") == ""
+        assert guarded("before_action :c, only: :b") == "4"
+        assert guarded("before_action :c, only: %i[b]") == "4"
+        assert guarded("before_action :c, except: [:b]") == "3"
+        assert guarded("before_action :c, except: %i[b d]") == "3 4"
+        assert guarded("before_action :c, only: SOME") == "3 4"
+        assert guarded("before_action :c, if: :e?") == "3 4"
+        assert guarded("before_action :c, unless: -> { e? }") == "3 4"
+        assert guarded("before_action :c; skip_before_action :c, only: :b") == "3"
+    }
+}
+
+test "callbacks and their methods may be in a parent or a concern" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let check = "  def c\n    head(:bad_request) unless params[:a].is_a?(String)\n  end\n"
+        let use = "  def b = params[:a].strip\n"
+        let bad = "2! params[:a].strip: missing, a number, true or false, a list or an object"
+        assert risks([("p.rb", "class PController\n  before_action :c\n${check}end\n"), ("a.rb", "class AController < PController\n${use}end\n")]) == ""
+        assert risks([("p.rb", "module V\n  class PController\n    before_action :c\n${check}  end\nend\n"), ("a.rb", "class V::AController < V::PController\n${use}end\n")]) == ""
+        assert risks([("p.rb", "module P\n  extend ActiveSupport::Concern\n  included do\n    before_action :c\n  end\n${check}end\n"), ("a.rb", "class AController\n${use}  include P\nend\n")]) == ""
+        assert risks([("p.rb", "class PController\n${check}end\n"), ("a.rb", "class AController < PController\n${use}  before_action :c\nend\n")]) == ""
+        // Not for others, nor where a class takes it back or has another `c`.
+        assert risks([("p.rb", "class PController\n  before_action :c\n${check}end\n"), ("a.rb", "class AController < QController\n${use}end\n")]) == bad
+        assert risks([("p.rb", "class PController\n  before_action :c\n${check}end\n"), ("a.rb", "class AController < PController\n${use}  skip_before_action :c\nend\n")]) == bad
+        assert risks([("p.rb", "class PController\n  before_action :c\n${check}end\n"), ("a.rb", "class AController < PController\n${use}  skip_before_action :c, only: %i[b]\nend\n")]) == bad
+        assert risks([("p.rb", "class PController\n  before_action :c\n${check}end\n"), ("a.rb", "class AController < PController\n${use}  def c = 1\nend\n")]) == bad
+    }
+}
+
+test "params is a request only where a request is" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let bad = "2! params[:a].strip: missing, a number, true or false, a list or an object"
+        for class in ["AController", "Api::A < Api::BaseController", "A < Sinatra::Base"] { assert risks([("a.rb", "class $class\n  def b = params[:a].strip\nend\n")]) == bad }
+        assert risks([("a.rb", "module A\n  def b = params[:a].strip\nend\n")]) == bad
+        for class in ["A < ApplicationMailer", "A", "A < Struct.new(:params)"] { assert risks([("a.rb", "class $class\n  def b = params[:a].strip\nend\n")]) == "" }
+        // One that gets them from a controller.
+        assert risks([("a.rb", "class AController\n  def b = C.new(params).d\nend\nclass C\n  attr_reader :params\n  def initialize(e)\n    @params = e\n  end\n  def d = params[:a].strip\nend\n")]) == "9! params[:a].strip: missing, a number, true or false, a list or an object"
+    }
+}
+
+test "of a request's environment only what the client sent is text" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert within("request.env['omniauth.auth'][:uid]\nrequest.env[c][:uid]") == ""
+        assert within("request.env['HTTP_A'].strip") == "2! request.env[:HTTP_A].strip: missing"
+        assert within("request.env['QUERY_STRING'].strip") == ""
+    }
+}
+
+test "a message has no line number, and a file that was read is not skipped" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let long = "# ${std.text.repeat("x", 6000)}\n"
+        let r = bflog.inputs.find(bflog.sort_files([("a.rb", .Some("class AController\n  def b = c(params[:a])\n  def c(d) = d.strip\nend\n")), ("b.rb", .Some(long)), ("c.rb", .None)]))
+        assert std.text.join(r.skipped, " ") == "c.rb"
+        let out = std.bytes.Bytes.new()
+        bflog.inputs_json(mut out, r)
+        let told = out.to_str()?
+        assert told.contains("an object (from a.rb)\"}") && told.contains("\"relatedLocations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"a.rb\"},\"region\":{\"startLine\":2}}}]")
+    }
+}
+
+test "what follows a function that needs text only runs if it was text" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert lines("d = params[:a]\nDomainName(d).domain\nd.end_with?('b')") == "2"
+        assert lines("DomainName(params[:a].to_s)\nparams[:a].strip") == "2"
+    }
+}
+
+test "a callback that may not run, or is taken back, is no check" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert guarded("before_action :c; skip_before_action :c, if: :e?") == "3 4"
+        assert guarded("before_action :c; skip_before_action :c, only: SOME") == "3 4"
+        // The last one of a name counts.
+        assert guarded("before_action :c; before_action :c, only: :b") == "4"
+        assert guarded("before_action :c; before_action :c, if: :e?") == "3 4"
+        // Callbacks run in order.
+        assert guarded("before_action :b; before_action :c") == "3"
+        assert guarded("before_action :c; before_action :b") == ""
+        assert guarded("before_action :c; prepend_before_action :b") == "3"
+    }
+}
+
+test "a class comes after its concerns, and those after its parent" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let check = "  def c\n    head(:bad_request) unless params[:a].is_a?(String)\n  end\n"
+        let use = "  def b = params[:a].strip\n"
+        let bad = "2! params[:a].strip: missing, a number, true or false, a list or an object"
+        let concern = "module Open\n  included do\n    skip_before_action :c\n  end\nend\n"
+        assert risks([("p.rb", "class PController\n  before_action :c\n${check}end\n"), ("o.rb", concern.clone()), ("a.rb", "class AController < PController\n${use}  include Open\nend\n")]) == bad
+        assert risks([("p.rb", "class PController\n  before_action :c\n${check}end\n"), ("o.rb", concern.clone()), ("a.rb", "class AController < PController\n${use}  include Open\n  before_action :c\nend\n")]) == ""
+    }
+}
+
+fn family(a: str, inner: str, outer: str) -> str needs { std.tasks.Tasks } { risks([("p.rb", "module V\nclass PController\n${inner}end\n"), ("q.rb", "class PController\n$outer"), ("a.rb", a.clone())]) }
+
+test "the parent of a class is the one that Ruby finds" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let check = "  before_action :c\n  def c\n    head(:bad_request) unless params[:a].is_a?(String)\n  end\nend\n"
+        let use = "  def b = params[:a].strip\nend\n"
+        let bad = "2! params[:a].strip: missing, a number, true or false, a list or an object"
+        let none = "end\n"
+        assert family("class V::AController < PController\n$use", none, check) == ""
+        assert family("class V::AController < PController\n$use", check, none) == bad
+        assert family("module V; class AController < ::PController\n${use}end\n", none, check) == ""
+        assert family("module V; class AController < ::PController\n${use}end\n", check, none) == bad
+        assert family("module V; class AController < PController\n${use}end\n", check, none) == ""
+        assert family("module V; class AController < PController\n${use}end\n", none, check) == bad
+    }
+}
+
+test "a helper that an action without the check calls is not checked" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let rest = "  def c\n    head(:bad_request) unless params[:a].is_a?(String)\n  end\nend\n"
+        let bad = "2! params[:a].strip: missing, a number, true or false, a list or an object"
+        assert risks([("a.rb", "class AController\n  def d = params[:a].strip\n  def b = d\n  before_action :c, except: :b\n$rest")]) == bad
+        assert risks([("a.rb", "class AController\n  def d = params[:a].strip\n  def b = 1\n  before_action :c, except: :b\n$rest")]) == ""
+    }
+}
+
+test "params may come to a class that is no controller" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let bad = "2! params[:a].strip: missing, a number, true or false, a list or an object"
+        for class in ["A < ApplicationCable::Channel", "A < Devise::FailureApp"] { assert risks([("a.rb", "class $class\n  def b = params[:a].strip\nend\n")]) == bad }
+        for how in ["delegate :params, to: :@c", "attr_accessor :params"] { assert risks([("a.rb", "class A\n  def b = params[:a].strip\n  $how\nend\n")]) == bad }
+        assert risks([("a.rb", "class A\n  def b = params[:a].strip\n  delegate :b, to: :params\nend\n")]) == ""
+        // Not because of a module it includes.
+        assert risks([("l.rb", "module L\nend\n"), ("a.rb", "class A\n  def b = params[:a].strip\n  include L\nend\n")]) == ""
+    }
+}
+
+/// Whether `params[:a].strip` after `before` in an action is a risk, in a class with these other lines.
+fn is_risky(rest: str, before: str, use: str = "params[:a].strip") -> bool needs { std.tasks.Tasks } {
+    risks([("a.rb", "class AController\n$rest\n  def b\n$before\n$use\n  end\nend\nclass V\n  def self.e(v)\n    raise A unless v.is_a?(String)\n  end\nend\n")]) != ""
+}
+
+test "a check may be in a callback without a name" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let check = "head(:bad_request) unless params[:a].is_a?(String)"
+        assert !is_risky("before_action -> { $check }", "")
+        assert !is_risky("before_action -> { $check }, only: :b", "")
+        assert !is_risky("before_action lambda { $check }", "")
+        assert !is_risky("before_action(->(x) { x.$check })", "")
+        assert is_risky("before_action -> { $check }, only: :c", "")
+        assert is_risky("def c = 1\nbefore_action :c, if: -> { $check }", "")
+    }
+}
+
+test "a check may be in a method that is called" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let good = "params[:a].is_a?(String)"
+        let answer = "def d\n  head(:bad_request) unless $good\nend"
+        assert !is_risky("$answer\nbefore_action :c\ndef c\n  d\nend", "")
+        assert !is_risky(answer, "d\nreturn if performed?")
+        assert !is_risky("def d\n  raise A unless $good\nend", "d")
+        assert !is_risky("", "V.e(params[:a])")
+        assert !is_risky("def d? = $good", "return unless d?")
+        assert !is_risky("def d? = !$good", "return if d?")
+        // It may not run, or not be what decides.
+        assert is_risky(answer, "d")
+        assert is_risky("$answer\nbefore_action :c\ndef c\n  d if params[:e]\nend", "")
+        assert is_risky("def d\n  raise A unless $good\nend", "d if params[:e]")
+        assert is_risky("def d\n  raise A unless $good\nend", "params[:e] && d")
+        assert is_risky("def d\n  raise A unless $good\nrescue A\n  1\nend", "d")
+        assert is_risky("def d? = params[:e] || $good", "return unless d?")
+        assert is_risky("def d? = $good", "return if d?")
+    }
+}
+
+test "a check does not count where the method is left before it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let check = "head(:bad_request) unless params[:a].is_a?(String)\nend"
+        assert is_risky("before_action :c\ndef c\n  return if params[:e]\n  $check", "")
+        assert !is_risky("before_action :c\ndef c\n  return head(:ok) if params[:e]\n  $check", "")
+        // Its end may answer always.
+        let good = "return if params[:a].is_a?(String)"
+        assert !is_risky("before_action :c\ndef c\n  $good\n  head(:bad_request)\nend", "")
+        assert !is_risky("def d\n  $good\n  raise A\nend", "d")
+        assert is_risky("def d\n  $good\n  head(:bad_request)\nend", "d")
+        assert is_risky("before_action :c\ndef c\n  return if params[:e]\n  $good\n  head(:bad_request)\nend", "")
+        // Then the value is missing, and no more than that.
+        let blank = "before_action :c\ndef c\n  return unless params[:a].present?\n  $check"
+        assert is_risky(blank, "")
+        assert !is_risky(blank, "", "params[:a].strip if params[:a].present?")
+    }
+}
+
+test "what holds within a condition does not hold after it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let check = "before_action :c\ndef c\n  head(:bad_request) if params[:a] && !params[:a].is_a?(String)\nend"
+        assert is_risky(check, "")
+        // Neither missing nor false is left.
+        assert !is_risky(check, "", "params[:a] && params[:a].strip")
+        assert is_risky("", "return if params[:a].is_a?(Array)", "params[:a] && params[:a].strip")
+    }
+}
+
+test "a check of all entries counts for each" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let all = "return unless params[:a].is_a?(Hash) && params[:a].values.all? { |x| x.is_a?(String) }"
+        assert !is_risky("", all, "params[:a].values.each { |x| x.strip }")
+        let each = "def d(v)\n  v.each do |x|\n    raise A unless x.is_a?(String)\n  end\nend"
+        let list = "return unless params[:a].is_a?(Array)"
+        assert !is_risky(each, "$list\nd(params[:a])", "params[:a].each { |x| x.strip }")
+        assert is_risky(each, list, "params[:a].each { |x| x.strip }")
+    }
+}
+
+test "a value that is assigned goes to the method that takes it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let use = "class AController\n  def b\n    zone = Zone.new\n    zone.a = params[:a]\n  end\nend\n"
+        assert risks([("a.rb", use.clone()), ("x.rb", "class Zone\n  def a=(v)\n    v.strip\n  end\nend\n")]).starts_with("3! v.strip: ")
+        assert risks([("a.rb", use), ("x.rb", "class Zone\n  def a=(v)\n    @a = v.to_s\n  end\nend\n")]) == ""
+    }
+}
+
+test "a check that may not run is no check" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let good = "params[:a].is_a?(String)"
+        let check = "head(:bad_request) unless $good"
+        let raises = "def d\n  raise A unless $good\nend"
+        assert is_risky("def d\n  raise A unless $good if params[:e]\nend", "d")
+        assert is_risky("def d\n  raise A unless $good rescue nil\nend", "d")
+        assert is_risky(raises, "x = params[:e]\nx &&= d")
+        assert is_risky("before_action -> { $check } unless Rails.env.test?", "")
+        assert is_risky("before_action -> { $check }, :only => :c", "")
+        assert is_risky("before_action :c, :only => :e\ndef c\n  $check\nend", "")
+        assert !is_risky("before_action :c, :only => :b\ndef c\n  $check\nend", "")
+        // The variable may not have the value.
+        let value = "a = params[:a]"
+        let of_a = "raise A unless a.nil? || a.is_a?(String)\nend"
+        assert is_risky("def d\n  if params[:e]\n    $value\n  end\n  $of_a", "d", "params[:a]&.strip")
+        assert !is_risky("def d\n  $value\n  $of_a", "d", "params[:a]&.strip")
+        assert !is_risky("def d\n  begin\n    $value\n  end\n  $of_a", "d", "params[:a]&.strip")
+        assert !is_risky("def d\n  raise A unless (a = params[:a]).is_a?(String)\nend", "d")
+        // The value may change after it.
+        assert is_risky("$raises\ndef e\n  params[:a] = params[:f]\nend", "d\ne")
+        assert !is_risky("$raises\ndef e\n  params[:a] = params[:f]\nend", "e\nd")
+    }
+}
+
+test "a check of all entries has to see all, as they are" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let list = "return unless params[:a].is_a?(Array)"
+        let use = "params[:a].each { |x| x.strip }"
+        let check = "raise A unless x.is_a?(String)"
+        assert !is_risky("", "$list\nparams[:a].each do |x|\n$check\nend", use)
+        assert is_risky("", "$list\nparams[:a].each do |x|\n$check\nbreak if x == 'e'\nend", use)
+        assert !is_risky("", "$list\nparams[:a].each do |x|\n$check\n3.times { |i| break if i > 1 }\nend", use)
+        assert is_risky("", "$list\nparams[:a].each do |x|\nx = x.to_s\n$check\nend", use)
+        assert !is_risky("", "$list\nparams[:a].each do |x|\nnext if x.nil?\n$check\nend", "params[:a].each { |x| x&.strip }")
+    }
+}
+
+test "only what answers the request stops it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let good = "params[:a].is_a?(String)"
+        let check = "head(:bad_request) unless $good"
+        // At the end of a callback.
+        for (last, methods, risky) in [("head(:ok)", "", false), ("return head(:ok)", "", false), ("render_error", "", false), ("render_to_string(1)", "", true), ("redirect_to_e?", "def redirect_to_e? = false", true), ("view.render(1)", "", true), ("e!", "def e! = head(:ok)", false), ("e!", "def e!\n  return if params[:f]\n  head(:ok)\nend", true), ("e!", "def e!\n  if f\n    head(:ok)\n  else\n    redirect_to(1)\n  end\nend", false), ("e!", "def e!\n  if f\n    head(:ok)\n  elsif g\n    redirect_to(1)\n  end\nend", true), ("redirect_path", "", true), ("render_e", "def render_e\n  head(:ok) if f\nend", true), ("render404", "", false), ("self.head(1)", "", false)] {
+            assert is_risky("$methods\nbefore_action :c\ndef c\n  return if $good\n  $last\nend", "") == risky
+        }
+        // Before the check.
+        for (first, risky) in [("return redirect_back(fallback_location: '/') unless e", false), ("unless e\n  respond_to { |f| f.json }\n  return\nend", false), ("return if render_inline?", true), ("return if redirect_path == 1", true)] {
+            assert is_risky("before_action :c\ndef c\n  $first\n  $check\nend", "") == risky
+        }
+        // A method of ours that always raises.
+        assert !is_risky("def e = f(1)\ndef f(x)\n  raise A, x\nend", "e unless $good")
+        assert is_risky("def e = head(:ok)", "e unless $good")
+        // What a `rescue` does then.
+        for (arm, risky) in [("head(:ok)", false), ("raise", false), ("nil", true), ("return", true)] {
+            assert is_risky("before_action :c\ndef c\n  e\n  $check\nrescue B\n  $arm\nend", "") == risky
+        }
+        assert is_risky("def d\n  raise A unless $good\nensure\n  return\nend", "d")
+        assert !is_risky("def d\n  raise A unless $good\nensure\n  e\nend", "d")
+    }
+}
+
+test "the check is in the method that runs" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let good = "params[:a].is_a?(String)"
+        let a = "class AController\n  def d\n    raise A unless $good\n  end\n  def b\n    d\n    params[:a].strip\n  end\nend\n"
+        assert risks([("a.rb", a.clone())]) == ""
+        assert risks([("a.rb", a), ("b.rb", "class BController < AController\n  def d = nil\nend\n")]) != ""
+        // Nor may it come from a module, and an answer that is replaced by one is still an answer.
+        let base = "class AController\n  before_action :c\n  def e! = head(:ok)\n  def c\n    e! unless $good\n  end\n  def b = params[:a].strip\nend\n"
+        assert risks([("a.rb", base.clone())]) == ""
+        assert risks([("a.rb", base.clone()), ("b.rb", "module M\n  def e! = 1\nend\nclass BController < AController\n  include M\nend\n")]) != ""
+        assert risks([("a.rb", base), ("b.rb", "module M\n  def e! = redirect_to(1)\nend\nclass BController < AController\n  include M\nend\n")]) == ""
+        // A class method calls those of the class.
+        assert is_risky("def self.e! = 1\ndef e! = raise(A)\ndef self.d(v)\n  e! unless v.is_a?(String)\n  v.strip\nend", "self.class.d(params[:a])", "1")
+        // `self.c` and `c` are two methods.
+        assert !is_risky("before_action :c\ndef self.c(x) = x\ndef c\n  head(:bad_request) unless $good\nend", "")
+        // A parameter hides a method, and may be called `params`.
+        assert is_risky("def d = $good\ndef e(d)\n  return unless d\n  params[:a].strip\nend", "e(1)", "1")
+        assert is_risky("def d(params)\n  raise A unless $good\nend", "d(JSON.parse(f))")
+        // The only `a=` there is may still be of another class.
+        assert risks([("a.rb", "class AController\n  def b\n    user = User.find(1)\n    user.a = params[:a]\n  end\nend\n"), ("x.rb", "class Tag\n  def a=(v)\n    v.strip\n  end\nend\n")]) == ""
+        // It may match in the text of a list.
+        assert is_risky("", "return unless params[:a].to_s.match?(/e/)")
+        assert !is_risky("", "return unless params[:a].to_s.match?(/\\Ae/)")
+    }
+}
+
+test "many checks in one method take no longer" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let body: Vec<str> = []
+        for n in 0..1000 { body.push("return render(1) if params[:k$n].blank?\nhead(1) unless params[:k$n].is_a?(String)\nreturn if performed?") }
+        let all = std.text.join(body, "\n")
+        assert !is_risky("before_action :c\ndef c\n$all\nend", "", "params[:k999].strip")
+    }
+}

@@ -1,0 +1,150 @@
+/// Groups statements with the same shape, largest first, and drops groups that sit inside a larger one.
+namespace bflog.flay
+
+pub struct Group { pub spans: Vec<bflog.scan.Span>, pub mass: u64, pub exact: bool, pub score: u64 }
+
+fn covered(taken: [Vec<bflog.scan.Span>], s: bflog.scan.Span) -> bool {
+    for t in taken[s.file] { if shared(s, t) * 4 >= s.mass * 3 { return true } }
+    false
+}
+
+fn by_size(a: bflog.scan.Span, b: bflog.scan.Span) -> std.Ordering {
+    if a.mass != b.mass { b.mass.cmp(a.mass) } else if a.shape != b.shape { a.shape.cmp(b.shape) } else if a.file != b.file { a.file.cmp(b.file) } else { a.start.cmp(b.start) }
+}
+
+fn group(move spans: Vec<bflog.scan.Span>) -> Group {
+    let n = spans.len()
+    let mass = spans[0].mass
+    let exact = true
+    for s in spans { if s.exact != spans[0].exact { exact = false } }
+    Group { spans: move spans, mass, exact, score: mass * n * (if exact { n } else { 1u64 }) }
+}
+
+/// Largest groups win. A copy at least three quarters inside a larger one is left out, except one to stand beside a single new copy.
+/// Flay's score: mass times copies, times copies again when they are identical.
+pub fn groups(move spans: Vec<bflog.scan.Span>, files: u64) -> Vec<Group> {
+    spans.sort_by(by_size)
+    let taken: Vec<Vec<bflog.scan.Span>> = []
+    for _ in 0..files { taken.push([]) }
+    let out: Vec<Group> = []
+    let i: u64 = 0
+    while i < spans.len() {
+        let j = i + 1
+        while j < spans.len() && spans[j].shape == spans[i].shape && spans[j].mass == spans[i].mass { j += 1 }
+        if j - i > 1 {
+            let inside: Vec<bflog.scan.Span> = []
+            let members: Vec<bflog.scan.Span> = []
+            for k in i..j {
+                let s = spans[k]
+                // Repeated lines match themselves one step along; keep copies that do not overlap.
+                if members.len() > 0 {
+                    let last = members[members.len() - 1]
+                    if last.file == s.file && s.start < last.start + last.mass { continue }
+                }
+                if covered(taken, s) { inside.push(s); continue }
+                members.push(s)
+            }
+            if members.len() == 1 {
+                let only = members[0]
+                for s in inside {
+                    if s.file == only.file && s.start < only.start + only.mass && only.start < s.start + s.mass { continue }
+                    members = if s.file < only.file || (s.file == only.file && s.start < only.start) { [s, only] } else { [only, s] }
+                    break
+                }
+            }
+            if members.len() > 1 {
+                for m in members { taken[m.file].push(m) }
+                out.push(group(move members))
+            }
+        }
+        i = j
+    }
+    out.sort_by(by_score)
+    out
+}
+
+fn by_score(a: Group, b: Group) -> std.Ordering { b.score.cmp(a.score) }
+
+/// How many tokens `a` and `b` have in common.
+fn shared(a: bflog.scan.Span, b: bflog.scan.Span) -> u64 {
+    let from = std.num.max(a.start, b.start)
+    let to = std.num.min(a.start + a.mass, b.start + b.mass)
+    if a.file == b.file && to > from { to - from } else { 0 }
+}
+
+/// The groups in each file, each with the span it has there.
+struct Listed { groups: Vec<Group>, at: Vec<Vec<(u64, bflog.scan.Span)>> }
+
+fn Listed.add(mut l: Listed, move g: Group) {
+    for s in g.spans { l.at[s.file].push((l.groups.len(), s)) }
+    l.groups.push(move g)
+}
+
+fn listed(files: u64) -> Listed {
+    let l = Listed { groups: [], at: [] }
+    for _ in 0..files { l.at.push([]) }
+    l
+}
+
+/// Whether one of the groups has every copy in `g`: at least three quarters of each, and each in another copy.
+fn Listed.has(l: Listed, g: Group) -> bool {
+    for (n, first) in l.at[g.spans[0].file] {
+        if shared(g.spans[0], first) * 4 < g.mass * 3 { continue }
+        let used: Map<u64, bool> = Map.new()
+        for s in g.spans {
+            for k in 0..l.groups[n].spans.len() {
+                if used.lookup(k) is .None && shared(s, l.groups[n].spans[k]) * 4 >= g.mass * 3 { used.insert(k, true); break }
+            }
+        }
+        if used.len() == g.spans.len() { return true }
+    }
+    l.repeats(g)
+}
+
+/// Whether every copy in `g` is made of small copies that one group lists: a row of the same thing.
+fn Listed.repeats(l: Listed, g: Group) -> bool {
+    let full: Map<u64, u64> = Map.new()
+    for s in g.spans {
+        let inside: Map<u64, u64> = Map.new()
+        for (n, o) in l.at[s.file] {
+            if o.mass * 2 > s.mass { continue }
+            let had = inside.lookup(n) ?? 0
+            let has = had + shared(s, o)
+            inside.insert(n, has)
+            if had * 4 >= s.mass * 3 || has * 4 < s.mass * 3 { continue }
+            let times = (full.lookup(n) ?? 0) + 1
+            if times == g.spans.len() { return true }
+            full.insert(n, times)
+        }
+    }
+    false
+}
+
+/// The groups of statements, and those of `copies` that none of them has. A group that such a copy has is left out.
+pub fn all(move statements: Vec<bflog.scan.Span>, move copies: Vec<bflog.scan.Span>, files: u64) -> Vec<Group> {
+    let known = listed(files)
+    let found = groups(move statements, files)
+    for g in move found { known.add(move g) }
+    let more = listed(files)
+    copies.sort_by(by_size)
+    let i: u64 = 0
+    while i < copies.len() {
+        let members: Vec<bflog.scan.Span> = [copies[i]]
+        let j = i + 1
+        while j < copies.len() && copies[j].shape == copies[i].shape && copies[j].mass == copies[i].mass {
+            // A place may match several others.
+            if shared(members[members.len() - 1], copies[j]) == 0 { members.push(copies[j]) }
+            j += 1
+        }
+        i = j
+        let g = group(move members)
+        if g.spans.len() > 1 && !known.has(g) && !more.has(g) { more.add(move g) }
+    }
+    let out: Vec<Group> = []
+    let Listed { groups: kept } = move known
+    for g in move kept { if !more.has(g) { out.push(move g) } }
+    let Listed { groups: added } = move more
+    for g in move added { out.push(move g) }
+    out.sort_by(by_score)
+    out
+}

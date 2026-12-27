@@ -1,0 +1,105 @@
+/// The paths that a JavaScript or TypeScript file reads, and the names it declares.
+namespace bflog.reach_web
+
+const NONE: u64 = bflog.params.NONE
+
+/// What the browser, React, Redux and servers call their own objects, besides the methods in `bflog.purity_web`.
+const FRAMEWORK: [str; 54] = [
+    "props", "ownProps", "nextProps", "prevProps", "state", "nextState", "prevState", "children", "current", "refs", "match", "params", "location", "history", "route", "router", "action", "payload", "dispatch",
+    "window", "document", "navigator", "globalThis", "process", "env", "meta", "target", "currentTarget", "relatedTarget", "nativeEvent", "event", "style", "dataset", "classList", "parentElement", "parentNode", "firstChild", "ownerDocument",
+    "req", "res", "request", "response", "headers", "body", "query", "searchParams", "cookies", "session", "signal", "data", "length", "get", "has", "constructor",
+]
+
+/// Words in place of an object that say nothing about it.
+const EMPTY: [str; 5] = ["super", "null", "undefined", "true", "false"]
+
+/// Whether a value, a list or a framework has this name, so what follows says nothing about our objects.
+/// A variable is only named like a method, so for the first name the framework's own objects count.
+pub fn is_common(name: str, rooted: bool) -> bool { bflog.lex.one_of(FRAMEWORK, name) || (!rooted && bflog.lex.one_of(bflog.purity_web.VALUES, name)) }
+
+const MODIFIERS: [str; 9] = ["get", "set", "static", "async", "public", "private", "protected", "readonly", "override"]
+
+/// `account` for `currentAccount`, and an empty string for what says nothing about the object.
+fn root(word: str) -> str {
+    if bflog.lex.one_of(EMPTY, word) { return "" }
+    if word.len() > 7 && word.starts_with("current") && bflog.lex.is_upper(word.byte(7)) { return "${std.text.lower(word[7..8])}${word[8..word.len()]}" }
+    word.clone()
+}
+
+struct File { src: str, t: Vec<bflog.lex.Token>, mate: Vec<u64> }
+
+/// `account` for the private field `#account` too.
+fn File.word(f: File, i: u64) -> str { let w = bflog.calls.word(f.src, f.t.view_of(), i); if w.len() > 1 && w.byte(0) == '#' { w[1..w.len()].clone() } else { w } }
+fn File.code(f: File, i: u64) -> u64 { bflog.calls.code(f.t.view_of(), i) }
+fn File.is_name(f: File, i: u64) -> bool { bflog.calls.is_name(f.src, f.t.view_of(), i) }
+fn File.is_dot(f: File, i: u64) -> bool { f.code(i) == 46 || f.code(i) == bflog.lex.OPTIONAL_DOT }
+
+/// The names that the file takes from others, whose parts are not reached through but looked up.
+fn imported(f: File) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    for i in 0..f.t.len() {
+        let w = f.word(i)
+        if w == "import" && f.code(i + 1) != 40 && f.code(i + 1) != 58 && f.code(i + 1) != 46 && (i == 0 || !f.is_dot(i - 1)) {
+            let j = i + 1
+            while j < f.t.len() && f.t[j].kind != bflog.lex.Kind.Text && f.code(j) != 59 { if f.is_name(j) { out.insert(f.word(j), true) }; j += 1 }
+        }
+        // `const { a } = require('b')`
+        if w == "require" && i > 1 && f.code(i - 1) == 61 {
+            let from = if f.code(i - 2) == 125 && f.mate[i - 2] != NONE { f.mate[i - 2] } else { i - 2 }
+            for j in from..i { if f.is_name(j) { out.insert(f.word(j), true) } }
+        }
+    }
+    out
+}
+
+/// Notes the names of fields and methods: in types, classes and objects.
+fn declare(f: File, mut out: bflog.reach.Part) {
+    for i in 0..f.t.len() {
+        if f.t[i].kind == bflog.lex.Kind.Class {
+            let o = i + 1
+            while o < f.t.len() && f.code(o) != 123 && f.code(o) != 59 { o += 1 }
+            if f.code(o) != 123 || f.mate[o] == NONE { continue }
+            let j = o + 1
+            while j < f.mate[o] { if f.is_name(j) && (f.t[j].first || f.code(j - 1) == 59 || bflog.lex.one_of(MODIFIERS, f.word(j - 1))) { out.declared.push(f.word(j)) }; j = bflog.calls.after(f.mate.view_of(), j) }
+            continue
+        }
+        if !f.is_name(i) || i == 0 { continue }
+        let p = f.code(i - 1)
+        if !(p == 123 || p == 44 || p == 59 || (f.t[i].first && !f.is_dot(i - 1)) || bflog.lex.one_of(MODIFIERS, f.word(i - 1))) { continue }
+        let c = f.code(i + 1)
+        if c == 58 || c == bflog.lex.ELVIS || (c == 63 && f.code(i + 2) == 58) { out.declared.push(f.word(i)) }
+        if c == 40 && f.mate[i + 1] != NONE && (f.code(f.mate[i + 1] + 1) == 58 || f.code(f.mate[i + 1] + 1) == 123) { out.declared.push(f.word(i)) }
+    }
+}
+
+pub fn read(src: str, l: bflog.lex.Lang) -> bflog.reach.Part {
+    let toks = bflog.lex.tokens(src, l)
+    let mates = bflog.scan.mates(src, toks.view_of(), false)
+    let f = File { src: src.clone(), t: move toks, mate: move mates }
+    let out = bflog.reach.Part {}
+    declare(f, mut out)
+    let taken = imported(f)
+    let next: u64 = 0
+    for i in 0..f.t.len() {
+        if i < next { continue }
+        let begins = f.is_dot(i) && i > 0 && f.is_name(i + 1)
+        if !begins && !f.is_name(i) { continue }
+        let names: Vec<str> = []
+        let j = if begins { i } else { i + 1 }
+        while true {
+            // `a!.b`
+            if f.code(j) == 33 && f.is_dot(j + 1) { j += 1 }
+            if !f.is_dot(j) || !f.is_name(j + 1) { break }
+            names.push(f.word(j + 1))
+            j += 2
+            if f.code(j) == 40 { break }
+        }
+        next = j
+        if !begins && (bflog.lex.is_upper(f.src.byte(f.t[i].start)) || taken.lookup(f.word(i)) is .Some(_)) { continue }
+        let all: Vec<str> = []
+        if !begins && f.word(i) != "this" { all.push(root(f.word(i))) }
+        for n in names { all.push(n.clone()) }
+        bflog.reach.note(mut out, f.src, f.t[i], move all, !begins, .Read)
+    }
+    out
+}

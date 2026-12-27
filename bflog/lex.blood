@@ -1,0 +1,780 @@
+/// One tokenizer for every language. A `Lang` says which comments, strings and block style apply.
+namespace bflog.lex
+
+@derive(Copy, Eq)
+pub enum Blocks { Brace, End, Indent }
+
+/// Operators, by their bytes.
+pub const FAT_ARROW: u64 = 0x3D3E // =>
+pub const THIN_ARROW: u64 = 0x2D3E // ->
+pub const AND: u64 = 0x2626 // &&
+pub const OR: u64 = 0x7C7C // ||
+pub const NULLISH: u64 = 0x3F3F // ??
+pub const ELVIS: u64 = 0x3F3A // ?:
+pub const OPTIONAL_DOT: u64 = 0x3F2E // ?.
+pub const SAFE_DOT: u64 = 0x262E // &.
+pub const INCREMENT: u64 = 0x2B2B // ++
+pub const DECREMENT: u64 = 0x2D2D // --
+pub const AND_SET: u64 = 0x26263D // &&=
+pub const OR_SET: u64 = 0x7C7C3D // ||=
+pub const NULLISH_SET: u64 = 0x3F3F3D // ??=
+
+/// Rust: the first `|` of `|a| b`, and the `||` of `|| b`.
+pub const CLOSURE: u64 = 0x7C01
+pub const BARE_CLOSURE: u64 = 0x7C02
+/// One bit per language, so a keyword can name all of its languages.
+pub const JS: u64 = 1
+pub const RUBY: u64 = 2
+pub const PYTHON: u64 = 4
+pub const RUST: u64 = 8
+pub const GO: u64 = 16
+pub const KOTLIN: u64 = 32
+pub const SWIFT: u64 = 64
+pub const SCALA: u64 = 128
+pub const BLOOD: u64 = 256
+pub const PHP: u64 = 512
+pub const JAVA: u64 = 1024
+pub const CSHARP: u64 = 2048
+pub const DART: u64 = 4096
+pub const C: u64 = 8192
+pub const CPP: u64 = 16384
+
+@derive(Copy)
+pub struct Lang {
+    pub tongue: u64
+    pub blocks: Blocks = .Brace
+    pub slash: bool = true
+    pub hash: bool = false
+    pub regex: bool = false
+    pub template: bool = false
+    pub jsx: bool = false
+    pub lifetimes: bool = false
+    pub bare_methods: bool = false
+    pub triple: bool = false
+    /// Statements end at `;` or `}`, never at a line break.
+    pub semicolons: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Name, Number, Text, Op, Fn, If, Loop, Switch, Case, Catch, Try, Else, Class, Do, End, Logic, Word }
+
+/// JavaScript and TypeScript.
+pub fn Lang.web(l: Lang) -> bool { l.regex && l.bare_methods }
+
+/// `code` is the packed bytes of an operator and 0 otherwise. `text` hashes the exact source. `last` is the line it ends on.
+@derive(Copy)
+pub struct Token { pub kind: Kind, pub code: u64, pub text: u64, pub start: u64, pub end: u64, pub line: u64, pub last: u64, pub column: u64, pub first: bool }
+
+pub fn lang_of(path: str) -> Option<Lang> {
+    let p: [u8] = path
+    let dot = p.len
+    while dot > 0 && p[dot - 1] != '.' && p[dot - 1] != '/' { dot -= 1 }
+    if dot == 0 || p[dot - 1] == '/' { return .None }
+    let e = path[dot..p.len]
+    if path.ends_with(".d.ts") { return .None }
+    let web = Lang { tongue: JS, regex: true, template: true, bare_methods: true }
+    if e == "ts" || e == "mts" || e == "cts" || e == "js" || e == "mjs" || e == "cjs" { return .Some(web) }
+    if e == "tsx" || e == "jsx" { return .Some(Lang { jsx: true, ..web }) }
+    if e == "rb" || e == "rake" { return .Some(Lang { tongue: RUBY, blocks: .End, slash: false, hash: true, regex: true }) }
+    if e == "py" { return .Some(Lang { tongue: PYTHON, blocks: .Indent, slash: false, hash: true, triple: true }) }
+    if e == "rs" { return .Some(Lang { tongue: RUST, lifetimes: true, semicolons: true }) }
+    if e == "go" { return .Some(Lang { tongue: GO }) }
+    if e == "kt" { return .Some(Lang { tongue: KOTLIN, triple: true }) }
+    if e == "swift" { return .Some(Lang { tongue: SWIFT, triple: true }) }
+    if e == "scala" { return .Some(Lang { tongue: SCALA, triple: true }) }
+    if e == "blood" { return .Some(Lang { tongue: BLOOD }) }
+    if e == "php" { return .Some(Lang { tongue: PHP, hash: true, semicolons: true }) }
+    let methods = Lang { tongue: JAVA, bare_methods: true, semicolons: true }
+    if e == "java" { return .Some(methods) }
+    if e == "cs" { return .Some(Lang { tongue: CSHARP, ..methods }) }
+    if e == "dart" { return .Some(Lang { tongue: DART, ..methods }) }
+    if e == "c" || e == "h" { return .Some(Lang { tongue: C, ..methods }) }
+    if e == "cc" || e == "cpp" || e == "cxx" || e == "hpp" { return .Some(Lang { tongue: CPP, ..methods }) }
+    .None
+}
+
+pub fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+
+pub fn one_of(words: [str], w: str) -> bool {
+    for x in words { if x == w { return true } }
+    false
+}
+
+fn is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b == '@' || b >= 128
+}
+
+/// The place after the text between `=begin` and `=end` if that starts at `i`, its line, and where that line starts.
+fn past_begin(d: [u8], at: u64, on: u64, from: u64) -> (u64, u64, u64) {
+    let i = at
+    let line = on
+    let line_start = from
+    if i + 6 > d.len || !eq(d[i..i + 6], "=begin") { return (i, line, line_start) }
+    while i < d.len && !(i + 4 <= d.len && eq(d[i..i + 4], "=end")) {
+        while i < d.len && d[i] != '\n' { i += 1 }
+        i = std.num.min(i + 1, d.len); line += 1; line_start = i
+    }
+    while i < d.len && d[i] != '\n' { i += 1 }
+    (i, line, line_start)
+}
+
+@overflow(wrap)
+pub fn hash(d: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for b in d { h = (h ^ b.to_u64()) * 1099511628211u64 }
+    h
+}
+
+const EVERY: u64 = 32767
+
+struct Keyword { text: str, kind: Kind, langs: u64 }
+
+/// What a word means depends on the language: `loop` is a keyword in Rust and a fine name in C.
+const KEYWORDS: [Keyword; 87] = [
+    Keyword { text: "if", kind: .If, langs: EVERY },
+    Keyword { text: "elsif", kind: .If, langs: RUBY },
+    Keyword { text: "unless", kind: .If, langs: RUBY },
+    Keyword { text: "elif", kind: .If, langs: PYTHON },
+    Keyword { text: "elseif", kind: .If, langs: PHP },
+    Keyword { text: "guard", kind: .If, langs: SWIFT },
+    Keyword { text: "for", kind: .Loop, langs: EVERY },
+    Keyword { text: "while", kind: .Loop, langs: EVERY & ~(GO) },
+    Keyword { text: "until", kind: .Loop, langs: RUBY },
+    Keyword { text: "loop", kind: .Loop, langs: RUST },
+    Keyword { text: "foreach", kind: .Loop, langs: PHP | CSHARP },
+    Keyword { text: "else", kind: .Else, langs: EVERY },
+    Keyword { text: "def", kind: .Fn, langs: RUBY | PYTHON | SCALA },
+    Keyword { text: "function", kind: .Fn, langs: JS | PHP },
+    Keyword { text: "func", kind: .Fn, langs: GO | SWIFT },
+    Keyword { text: "fun", kind: .Fn, langs: KOTLIN },
+    Keyword { text: "fn", kind: .Fn, langs: RUST | BLOOD | PHP },
+    Keyword { text: "case", kind: .Switch, langs: RUBY },
+    Keyword { text: "case", kind: .Case, langs: EVERY & ~(RUBY | PYTHON | RUST | KOTLIN | BLOOD) },
+    Keyword { text: "when", kind: .Case, langs: RUBY },
+    Keyword { text: "when", kind: .Switch, langs: KOTLIN },
+    Keyword { text: "switch", kind: .Switch, langs: EVERY & ~(RUBY | PYTHON | RUST | KOTLIN | SCALA | BLOOD) },
+    Keyword { text: "match", kind: .Switch, langs: RUST | SCALA | BLOOD | PHP },
+    Keyword { text: "select", kind: .Switch, langs: GO },
+    Keyword { text: "catch", kind: .Catch, langs: EVERY & ~(RUBY | PYTHON | RUST | GO | BLOOD | C) },
+    Keyword { text: "rescue", kind: .Catch, langs: RUBY },
+    Keyword { text: "except", kind: .Catch, langs: PYTHON },
+    Keyword { text: "try", kind: .Try, langs: EVERY & ~(RUBY | RUST | GO | BLOOD | C | SWIFT) },
+    Keyword { text: "finally", kind: .Try, langs: EVERY & ~(RUBY | RUST | GO | BLOOD | C) },
+    Keyword { text: "begin", kind: .Try, langs: RUBY },
+    Keyword { text: "ensure", kind: .Try, langs: RUBY },
+    Keyword { text: "class", kind: .Class, langs: EVERY & ~(RUST | GO | BLOOD | C) },
+    Keyword { text: "module", kind: .Class, langs: RUBY },
+    Keyword { text: "struct", kind: .Class, langs: RUST | GO | SWIFT | BLOOD | CSHARP | C | CPP },
+    Keyword { text: "enum", kind: .Class, langs: EVERY & ~(RUBY | PYTHON | GO | SCALA) },
+    Keyword { text: "interface", kind: .Class, langs: JS | GO | KOTLIN | PHP | JAVA | CSHARP | DART },
+    Keyword { text: "impl", kind: .Class, langs: RUST | BLOOD },
+    Keyword { text: "trait", kind: .Class, langs: RUST | SCALA | BLOOD | PHP },
+    Keyword { text: "namespace", kind: .Class, langs: JS | PHP | CSHARP | CPP },
+    Keyword { text: "extension", kind: .Class, langs: SWIFT | DART },
+    Keyword { text: "protocol", kind: .Class, langs: SWIFT },
+    Keyword { text: "do", kind: .Do, langs: EVERY & ~(PYTHON | RUST | GO | BLOOD | SWIFT) },
+    Keyword { text: "do", kind: .Try, langs: SWIFT },
+    Keyword { text: "try", kind: .Word, langs: SWIFT },
+    Keyword { text: "repeat", kind: .Do, langs: SWIFT },
+    Keyword { text: "init", kind: .Fn, langs: SWIFT },
+    Keyword { text: "deinit", kind: .Fn, langs: SWIFT },
+    Keyword { text: "subscript", kind: .Fn, langs: SWIFT },
+    Keyword { text: "actor", kind: .Class, langs: SWIFT },
+    Keyword { text: "end", kind: .End, langs: RUBY },
+    Keyword { text: "and", kind: .Logic, langs: RUBY | PYTHON | PHP },
+    Keyword { text: "or", kind: .Logic, langs: RUBY | PYTHON | PHP },
+    Keyword { text: "return", kind: .Word, langs: EVERY },
+    Keyword { text: "break", kind: .Word, langs: EVERY },
+    Keyword { text: "continue", kind: .Word, langs: EVERY },
+    Keyword { text: "in", kind: .Word, langs: EVERY & ~(C) },
+    Keyword { text: "import", kind: .Word, langs: EVERY & ~(C) },
+    Keyword { text: "yield", kind: .Word, langs: EVERY & ~(C) },
+    Keyword { text: "await", kind: .Word, langs: EVERY & ~(C) },
+    Keyword { text: "async", kind: .Word, langs: EVERY & ~(C) },
+    Keyword { text: "with", kind: .Word, langs: EVERY & ~(C) },
+    Keyword { text: "not", kind: .Word, langs: EVERY & ~(JS | C) },
+    Keyword { text: "from", kind: .Word, langs: EVERY & ~(JS | C) },
+    Keyword { text: "raise", kind: .Word, langs: EVERY & ~(JS | C) },
+    Keyword { text: "assert", kind: .Word, langs: EVERY & ~(JS | C) },
+    Keyword { text: "move", kind: .Word, langs: RUST },
+    Keyword { text: "mut", kind: .Word, langs: RUST },
+    Keyword { text: "lambda", kind: .Word, langs: PYTHON },
+    Keyword { text: "const", kind: .Word, langs: EVERY & ~(PYTHON) },
+    Keyword { text: "static", kind: .Word, langs: EVERY & ~(PYTHON) },
+    Keyword { text: "typeof", kind: .Word, langs: EVERY & ~(PYTHON) },
+    Keyword { text: "default", kind: .Word, langs: EVERY & ~(PYTHON) },
+    Keyword { text: "sizeof", kind: .Word, langs: C | CPP },
+    Keyword { text: "next", kind: .Word, langs: EVERY & ~(JS | PYTHON | C) },
+    Keyword { text: "then", kind: .Word, langs: EVERY & ~(JS | PYTHON | C) },
+    Keyword { text: "pub", kind: .Word, langs: EVERY & ~(JS | PYTHON | C) },
+    Keyword { text: "defer", kind: .Word, langs: EVERY & ~(JS | PYTHON | C) },
+    Keyword { text: "go", kind: .Word, langs: EVERY & ~(JS | PYTHON | C) },
+    Keyword { text: "new", kind: .Word, langs: EVERY & ~(PYTHON | C) },
+    Keyword { text: "throw", kind: .Word, langs: EVERY & ~(PYTHON | C) },
+    Keyword { text: "let", kind: .Word, langs: EVERY & ~(PYTHON | C) },
+    Keyword { text: "var", kind: .Word, langs: EVERY & ~(PYTHON | C) },
+    Keyword { text: "export", kind: .Word, langs: EVERY & ~(PYTHON | C) },
+    Keyword { text: "super", kind: .Word, langs: EVERY & ~(PYTHON | C) },
+    Keyword { text: "instanceof", kind: .Word, langs: EVERY & ~(PYTHON | C) },
+    Keyword { text: "void", kind: .Word, langs: EVERY & ~(PYTHON | C) },
+    Keyword { text: "delete", kind: .Word, langs: EVERY & ~(PYTHON | C) },
+]
+
+fn word_kind(w: [u8], l: Lang) -> Kind {
+    if w.len < 2 || w.len > 10 || w[0] < 'a' || w[0] > 'z' { return .Name }
+    for k in KEYWORDS { if (k.langs & l.tongue) != 0 && eq(w, k.text) { return k.kind } }
+    .Name
+}
+
+@inline
+pub fn eq(w: [u8], s: str) -> bool { let b: [u8] = s; std.bytes.eq(w, b) }
+
+/// Byte after a quoted string that opens at `i`. A one-line string that never closes ends at the quote.
+fn after_string(d: [u8], i: u64, multi: bool, interp: bool) -> u64 {
+    let q = d[i]
+    let j = i + 1
+    while j < d.len {
+        let b = d[j]
+        if b == '\\' { j += 2; continue }
+        if b == q { return j + 1 }
+        if b == '\n' && !multi { return i + 1 }
+        if interp && b == '#' && j + 1 < d.len && d[j + 1] == '{' { j = after_braces(d, j + 2); continue }
+        j += 1
+    }
+    if multi { d.len } else { i + 1 }
+}
+
+fn after_braces(d: [u8], i: u64) -> u64 {
+    let depth: u64 = 1
+    let j = i
+    while j < d.len {
+        let b = d[j]
+        if b == '"' || b == '\'' { j = after_string(d, j, true, true); continue }
+        if b == '{' { depth += 1 }
+        if b == '}' { depth -= 1; if depth == 0 { return j + 1 } }
+        j += 1
+    }
+    d.len
+}
+
+fn after_regex(d: [u8], i: u64, multi: bool) -> u64 {
+    let j = i + 1
+    let set = false
+    while j < d.len {
+        let b = d[j]
+        if b == '\n' && !multi { return i + 1 }
+        if b == '\\' { j += 2; continue }
+        if b == '#' && j + 1 < d.len && d[j + 1] == '{' { j = after_braces(d, j + 2); continue }
+        if b == '[' { set = true }
+        if b == ']' { set = false }
+        if b == '/' && !set {
+            j += 1
+            while j < d.len && d[j] >= 'a' && d[j] <= 'z' { j += 1 }
+            return j
+        }
+        j += 1
+    }
+    i + 1
+}
+
+/// Whether a Ruby symbol such as `:<=` can start with `b`.
+fn is_operator(b: u8) -> bool { b == '`' || b == '/' || b == '%' || b == '<' || b == '>' || b == '=' || b == '!' || b == '+' || b == '-' || b == '*' || b == '&' || b == '|' || b == '^' || b == '~' }
+
+/// A Ruby string with code in it: its brackets or quotes, and how many are open.
+@derive(Copy)
+struct Quote { open: u8, shut: u8, deep: u64 }
+
+/// Skip string text from `i`. Stops after the closing quote, or after `#{` with the depth to return at.
+fn ruby_text(d: [u8], i: u64, q: Quote, mut depths: Vec<u64>, mut quotes: Vec<Quote>, depth: u64) -> u64 {
+    let j = i
+    let deep = q.deep
+    while j < d.len {
+        let b = d[j]
+        if b == '\\' { j += 2; continue }
+        if b == '#' && j + 1 < d.len && d[j + 1] == '{' {
+            depths.push(depth)
+            quotes.push(Quote { deep, ..q })
+            return j + 2
+        }
+        j += 1
+        if b == q.shut {
+            deep -= 1
+            if deep == 0 {
+                while b == '/' && j < d.len && d[j] >= 'a' && d[j] <= 'z' { j += 1 }
+                return j
+            }
+        } else if b == q.open { deep += 1 }
+    }
+    d.len
+}
+
+fn closer(b: u8) -> u8 { if b == '(' { ')' } else if b == '[' { ']' } else if b == '{' { '}' } else if b == '<' { '>' } else { b } }
+
+fn op_len(d: [u8], i: u64) -> u64 {
+    let a = d[i]
+    let b = if i + 1 < d.len { d[i + 1] } else { 0u8 }
+    let c = if i + 2 < d.len { d[i + 2] } else { 0u8 }
+    if (a == '=' || a == '!') && b == '=' && c == '=' { return 3 }
+    if (a == '&' && b == '&' || a == '|' && b == '|' || a == '?' && b == '?' || a == '*' && b == '*') && c == '=' { return 3 }
+    if a == '.' && b == '.' && c == '.' { return 3 }
+    if a == '.' && b == '.' { return 2 }
+    if b == '=' && (a == '=' || a == '!' || a == '<' || a == '>' || a == '+' || a == '-' || a == '*' || a == '/' || a == '%' || a == '&' || a == '|' || a == '^' || a == ':') { return 2 }
+    if b == '>' && (a == '=' || a == '-') { return 2 }
+    if a == b && (a == '&' || a == '|' || a == '?' || a == '+' || a == '-' || a == ':' || a == '*' || a == '<') { return 2 }
+    if b == '.' && (a == '?' || a == '&') && !(c >= '0' && c <= '9') { return 2 }
+    if a == '<' && b == '-' { return 2 }
+    if a == '=' && b == '~' { return 2 }
+    1
+}
+
+fn last(v: [u64]) -> u64 { if v.len > 0 { v[v.len - 1] } else { 0xFFFF_FFFF_FFFF_FFFFu64 } }
+
+/// Whether the `<` at `i`, where a value is expected, opens a JSX element and not type parameters.
+fn opens_element(d: [u8], i: u64) -> bool {
+    let j = i + 1
+    if j >= d.len { return false }
+    if d[j] == '>' { return true }
+    if !((d[j] >= 'a' && d[j] <= 'z') || (d[j] >= 'A' && d[j] <= 'Z')) { return false }
+    while j < d.len && is_word(d[j]) { j += 1 }
+    while j < d.len && (d[j] == ' ' || d[j] == '\n') { j += 1 }
+    !(j < d.len && (d[j] == ',' || d[j] == '=')) && !(j + 8 <= d.len && eq(d[j..j + 8], "extends "))
+}
+
+/// Whether the `<<` at `i`, followed by a word or a quote, opens a heredoc. After a name it does if the line that ends it is there.
+fn opens_heredoc(d: [u8], i: u64, value_before: bool, argument: bool) -> bool {
+    let b = d[i + 2]
+    let quoted = b == '"' || b == '\'' || b == '`'
+    if !quoted && !(is_word(b) && !(b >= '0' && b <= '9') && b != '@' && b != '$') { return false }
+    if !value_before { return true }
+    if !argument { return false }
+    let from = if quoted { i + 3 } else { i + 2 }
+    let to = from
+    while to < d.len && d[to] != '\n' && (if quoted { d[to] != b } else { is_word(d[to]) }) { to += 1 }
+    let j = to
+    let end = std.num.min(d.len, i + 100_000)
+    while j < end {
+        while j < end && d[j] != '\n' { j += 1 }
+        let s = j + 1
+        j = s
+        while j < end && d[j] != '\n' { j += 1 }
+        if s < j && std.bytes.eq(d[s..if d[j - 1] == '\r' { j - 1 } else { j }], d[from..to]) { return true }
+    }
+    false
+}
+
+pub fn tokens(d: [u8], l: Lang) -> Vec<Token> {
+    let out: Vec<Token> = Vec.with_capacity<Token>(d.len / 4 + 8)
+    // A byte order mark is no text.
+    let i: u64 = if d.len > 2 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF { 3 } else { 0 }
+    let line: u64 = 1
+    let line_start: u64 = 0
+    let first = true
+    let depths: Vec<u64> = []
+    let quotes: Vec<Quote> = []
+    let depth: u64 = 0
+    let ruby = l.blocks == Blocks.End
+    let heredoc: Vec<(u64, u64, bool)> = []
+    // Brace depths of the JSX tags being read and of the elements they opened.
+    let tags: Vec<u64> = []
+    let elements: Vec<u64> = []
+    // Open type arguments inside a tag: `<List<Item> all>`.
+    let angles: u64 = 0
+    if ruby { let (past, on, from) = past_begin(d, i, line, line_start); i = past; line = on; line_start = from }
+    while i < d.len {
+        if elements.len() > 0 && last(elements) == depth && (tags.len() == 0 || last(tags) != depth) {
+            // Text between tags, then a closing tag if one follows.
+            let start = i
+            let at_line = line
+            let column = i - line_start
+            let words = false
+            while i < d.len && d[i] != '<' && d[i] != '{' {
+                if d[i] == '\n' { line += 1; line_start = i + 1 } else if d[i] != ' ' && d[i] != '\t' && d[i] != '\r' { words = true }
+                i += 1
+            }
+            if i + 1 < d.len && d[i] == '<' && d[i + 1] == '/' {
+                while i < d.len && d[i] != '>' { if d[i] == '\n' { line += 1; line_start = i + 1 }; i += 1 }
+                i = std.num.min(i + 1, d.len)
+                elements.truncate(elements.len() - 1)
+                words = true
+            }
+            if words { out.push(Token { kind: .Text, code: 0, text: hash(d[start..i]), start, end: i, line: at_line, last: line, column, first: false }) }
+            first = false
+            if i >= d.len || d[i] != '<' && d[i] != '{' { continue }
+            if elements.len() > 0 && last(elements) == depth && i + 1 < d.len && d[i] == '<' && d[i + 1] == '/' { continue }
+        }
+        let b = d[i]
+        if b == '\n' {
+            i += 1; line += 1; line_start = i; first = true
+            for h in heredoc {
+                let done = false
+                let from = i
+                let holes = false
+                while i < d.len && !done {
+                    let e = i
+                    while e < d.len && d[e] != '\n' { e += 1 }
+                    let s = i
+                    while s < e && (d[s] == ' ' || d[s] == '\t') { s += 1 }
+                    done = std.bytes.eq(d[s..if e > s && d[e - 1] == '\r' { e - 1 } else { e }], d[h.0..h.1])
+                    while !h.2 && !done && s + 1 < e {
+                        if d[s] == '\\' { s += 2; continue }
+                        if d[s] != '#' || d[s + 1] != '{' { s += 1; continue }
+                        // Code in the text: read it on its own, between the two parts around it.
+                        out.push(Token { kind: .Text, code: 0, text: hash(d[from..s + 2]), start: from, end: s + 2, line, last: line, column: 0, first: false })
+                        let shut = std.num.max(after_braces(d, s + 2) - 1, s + 2)
+                        for x in tokens(d[s + 2..shut], l) { out.push(Token { start: x.start + s + 2, end: x.end + s + 2, line: x.line + line - 1, last: x.last + line - 1, first: false, ..x }) }
+                        for k in s + 2..shut { if d[k] == '\n' { line += 1 } }
+                        holes = true
+                        from = shut
+                        s = shut + 1
+                        e = std.num.max(e, s)
+                        while e < d.len && d[e] != '\n' { e += 1 }
+                    }
+                    if done && holes { out.push(Token { kind: .Text, code: 0, text: hash(d[from..i]), start: from, end: i, line, last: line, column: 0, first: false }) }
+                    i = std.num.min(e + 1, d.len); line += 1; line_start = i
+                }
+            }
+            heredoc.clear()
+            // What follows is data.
+            if ruby && i + 7 <= d.len && eq(d[i..i + 7], "__END__") && (i + 7 == d.len || d[i + 7] == '\n' || d[i + 7] == '\r') { break }
+            if ruby { let (past, on, from) = past_begin(d, i, line, line_start); i = past; line = on; line_start = from }
+            continue
+        }
+        if b == ' ' || b == '\t' || b == '\r' { i += 1; continue }
+        let n = if i + 1 < d.len { d[i + 1] } else { 0u8 }
+        if (l.slash && b == '/' && n == '/') || (l.hash && b == '#') {
+            while i < d.len && d[i] != '\n' { i += 1 }
+            continue
+        }
+        if l.slash && b == '/' && n == '*' {
+            i += 2
+            // Comments hold comments in some languages.
+            let deep: u64 = 1
+            while i < d.len {
+                let m = if i + 1 < d.len { d[i + 1] } else { 0u8 }
+                if d[i] == '*' && m == '/' { i += 2; deep -= 1; if deep == 0 { break }; continue }
+                if d[i] == '/' && m == '*' && (l.tongue & (RUST | SWIFT | KOTLIN | SCALA)) != 0 { i += 2; deep += 1; continue }
+                if d[i] == '\n' { line += 1; line_start = i + 1; first = true }
+                i += 1
+            }
+            continue
+        }
+        if b == '#' && first && l.bare_methods && l.semicolons {
+            // Preprocessor line, with its continuations.
+            let quoted = false
+            while i < d.len && d[i] != '\n' {
+                let m = if i + 1 < d.len { d[i + 1] } else { 0u8 }
+                if d[i] == '"' { quoted = !quoted }
+                if d[i] == '\\' && (m == '\n' || (m == '\r' && i + 2 < d.len && d[i + 2] == '\n')) { i += if m == '\n' { 1 } else { 2 }; line += 1; line_start = i + 1 }
+                else if d[i] == '/' && m == '/' && !quoted { while i + 1 < d.len && d[i + 1] != '\n' { i += 1 } }
+                else if d[i] == '/' && m == '*' && !quoted {
+                    i += 2
+                    while i < d.len && !(d[i] == '*' && i + 1 < d.len && d[i + 1] == '/') { if d[i] == '\n' { line += 1; line_start = i + 1 }; i += 1 }
+                    i += 1
+                }
+                i += 1
+            }
+            i = std.num.min(i, d.len)
+            continue
+        }
+        let start = i
+        let at_line = line
+        let column = start - line_start
+        // A line break inside an element never ends a statement.
+        if tags.len() > 0 && last(tags) == depth { first = false }
+        let kind = Kind.Op
+        let code: u64 = 0
+        let prev = if out.len() > 0 { out[out.len() - 1] } else { Token { kind: .Op, code: 59, text: 0, start: 0, end: 0, line: 0, last: 0, column: 0, first: true } }
+        // `puts /a/` and `puts %w[a]`: an argument, where `a / b` and `a % b` are arithmetic.
+        let argument = ruby && prev.kind == Kind.Name && prev.end < i && n != ' ' && n != '='
+        let in_hole = prev.kind == Kind.Text && prev.end > prev.start + 2 && d[prev.end - 1] == '{' && (d[prev.end - 2] == '$' || d[prev.end - 2] == '#')
+        // No Ruby line starts with a division.
+        let value_before = !(ruby && first) && (prev.kind == Kind.Name || prev.kind == Kind.Number || (prev.kind == Kind.Text && !in_hole) || prev.code == 41 || prev.code == 93 || prev.code == 125 || prev.kind == Kind.End || (l.tongue == RUST && prev.code == 63)
+            // Ruby: `new / 2`, `default/2`, where these words are plain names.
+            || (ruby && prev.kind == Kind.Word && (n == ' ' || prev.end == i)))
+        if (l.template || ruby) && b == '}' && depths.len() > 0 && depth == depths[depths.len() - 1] {
+            // Back inside a template string.
+            depths.truncate(depths.len() - 1)
+            first = false
+            if quotes.len() > 0 {
+                let q = quotes[quotes.len() - 1]
+                quotes.truncate(quotes.len() - 1)
+                i = ruby_text(d, i + 1, q, mut depths, mut quotes, depth)
+            } else { i = template_text(d, i + 1, mut depths, depth) }
+            kind = .Text
+        } else if b >= '0' && b <= '9' {
+            while i < d.len && (is_word(d[i]) || (d[i] == '.' && i + 1 < d.len && d[i + 1] >= '0' && d[i + 1] <= '9')) { i += 1 }
+            // `1.`
+            if !ruby && i + 1 < d.len && d[i] == '.' && d[i + 1] != '.' && !is_word(d[i + 1]) { i += 1 }
+            kind = .Number
+        } else if is_word(b) || (l.web() && b == '#' && is_word(n)) {
+            // `#private`
+            if b == '#' { i += 1 }
+            while i < d.len && is_word(d[i]) { i += 1 }
+            // `$'`, the text after a match.
+            if ruby && i == start + 1 && b == '$' && i < d.len && d[i] > ' ' { i += 1 }
+            if ruby && i < d.len && (d[i] == '?' || d[i] == '!') && !(i + 1 < d.len && d[i + 1] == '=') { i += 1 }
+            let label = ruby && i + 1 < d.len && d[i] == ':' && d[i + 1] != ':'
+            let member = prev.code == 46 || prev.code == OPTIONAL_DOT || prev.code == SAFE_DOT || (ruby && prev.code == 0x3A3A)
+            // `{ for: id }`
+            let colon = i < d.len && (d[i] == ':' || (d[i] == '?' && i + 1 < d.len && d[i + 1] == ':'))
+            let key = l.web() && colon && (prev.code == 123 || prev.code == 44 || ((prev.code == 59 || first) && !eq(d[start..i], "default")))
+            kind = if label || member || key || (ruby && prev.kind == Kind.Fn) { .Name } else { word_kind(d[start..i], l) }
+            // Swift: `wait(for: x)`, `func wait(for x: Int)`.
+            if l.tongue == SWIFT && (prev.code == 40 || prev.code == 44) && kind != Kind.Case && kind != Kind.Word { kind = .Name }
+            if l.tongue == RUST && i - start <= 2 && d[i - 1] == 'r' && i < d.len && (d[i] == '"' || d[i] == '#') {
+                let shut = after_hashes(d, i)
+                if shut > i { i = shut; kind = .Text }
+            }
+            if i < d.len && (d[i] == '"' || d[i] == '\'') && i - start <= 2 && l.blocks == Blocks.Indent {
+                let t = i + 2 < d.len && d[i + 1] == d[i] && d[i + 2] == d[i]
+                let j = i + 1
+                let holes = false
+                let raw = false
+                for k in start..i { holes = holes || d[k] == 'f' || d[k] == 'F'; raw = raw || d[k] == 'r' || d[k] == 'R' }
+                i = if t { after_triple(d, i) } else { after_string(d, i, false, false) }
+                kind = .Text
+                while holes && j < i {
+                    if d[j] == '\\' && !raw { j += 2; continue }
+                    if d[j] != '{' { j += 1; continue }
+                    if j + 1 < i && d[j + 1] == '{' { j += 2; continue }
+                    // Code in the text goes in parentheses between the parts around it.
+                    let e = after_hole(d, j + 1, i)
+                    if e.1 >= i { break }
+                    out.push(Token { kind: .Text, code: 0, text: hash(d[start..j]), start, end: j, line: at_line, last: at_line, column, first })
+                    for k in start..j { if d[k] == '\n' { line += 1; line_start = k + 1 } }
+                    out.push(Token { kind: .Op, code: 40, text: hash(d[j..j + 1]), start: j, end: j + 1, line, last: line, column: 0, first: false })
+                    for x in tokens(d[j + 1..e.0], l) { out.push(Token { start: x.start + j + 1, end: x.end + j + 1, line: x.line + line - 1, last: x.last + line - 1, first: false, ..x }) }
+                    for k in j..e.1 { if d[k] == '\n' { line += 1; line_start = k + 1 } }
+                    out.push(Token { kind: .Op, code: 41, text: hash(d[e.1..e.1 + 1]), start: e.1, end: e.1 + 1, line, last: line, column: 0, first: false })
+                    start = e.1 + 1
+                    at_line = line
+                    first = false
+                    j = start
+                }
+            }
+        } else if l.tongue == SWIFT && (b == '"' || (b == '#' && (n == '"' || n == '#'))) {
+            let holes: Vec<(u64, u64)> = []
+            i = swift_string(d, i, mut holes)
+            kind = if i > start + 1 { .Text } else { .Word }
+            for h in holes {
+                // Cut off inside the code.
+                if h.1 >= d.len { break }
+                // Code in the text sits between the parts around it.
+                out.push(Token { kind: .Text, code: 0, text: hash(d[start..h.0 - 1]), start, end: h.0 - 1, line: at_line, last: at_line, column, first })
+                for k in start..h.0 { if d[k] == '\n' { line += 1; line_start = k + 1 } }
+                out.push(Token { kind: .Op, code: 40, text: hash(d[h.0 - 1..h.0]), start: h.0 - 1, end: h.0, line, last: line, column: 0, first: false })
+                for x in tokens(d[h.0..h.1], l) { out.push(Token { start: x.start + h.0, end: x.end + h.0, line: x.line + line - 1, last: x.last + line - 1, first: false, ..x }) }
+                for k in h.0..h.1 { if d[k] == '\n' { line += 1; line_start = k + 1 } }
+                out.push(Token { kind: .Op, code: 41, text: hash(d[h.1..h.1 + 1]), start: h.1, end: h.1 + 1, line, last: line, column: 0, first: false })
+                start = h.1 + 1
+                at_line = line
+                first = false
+            }
+        } else if l.tongue == SWIFT && b == '#' && first && (starts_at(d, i, "#if") || starts_at(d, i, "#else") || starts_at(d, i, "#end")) {
+            // `#if DEBUG`
+            while i < d.len && d[i] != '\n' { i += 1 }
+            continue
+        } else if l.triple && (b == '"' || b == '\'') && n == b && i + 2 < d.len && d[i + 2] == b {
+            i = after_triple(d, i)
+            kind = .Text
+        } else if ruby && (b == '"' || (b == '`' && prev.kind != Kind.Fn)) {
+            i = ruby_text(d, i + 1, Quote { open: b, shut: b, deep: 1 }, mut depths, mut quotes, depth)
+            kind = .Text
+        } else if b == '"' || (b == '\'' && !l.lifetimes) {
+            i = after_string(d, i, ruby || (b == '"' && (l.tongue & (RUST | PHP)) != 0) || (tags.len() > 0 && last(tags) == depth), ruby && b == '"')
+            kind = if i > start + 1 { .Text } else { .Word }
+        } else if b == '\'' {
+            i = if i + 2 < d.len && (d[i + 2] == '\'' || n == '\\') { after_string(d, i, false, false) } else { i + 1 }
+            kind = .Text
+        } else if b == '`' && !ruby {
+            i = if l.template { template_text(d, i + 1, mut depths, depth) } else if l.tongue == GO { after_raw(d, i + 1) } else { after_string(d, i, true, false) }
+            kind = .Text
+        } else if l.regex && b == '/' && prev.kind != Kind.Fn && (!value_before || argument) {
+            i = after_regex(d, i, ruby && !value_before)
+            kind = if i > start + 1 { .Text } else { .Op }
+            if ruby && i > start + 1 { i = ruby_text(d, start + 1, Quote { open: b, shut: b, deep: 1 }, mut depths, mut quotes, depth) }
+        } else if ruby && b == '%' && prev.kind != Kind.Fn && (!value_before || argument) && (n == '(' || n == '[' || n == '{' || (i + 2 < d.len && !is_word(d[i + 2]) && d[i + 2] != ' ')) && (n == 'w' || n == 'i' || n == 'q' || n == 'Q' || n == 'r' || n == 'W' || n == 'I' || n == 'x' || n == 's' || n == '(' || n == '[' || n == '{') {
+            let o = if n == '(' || n == '[' || n == '{' { i + 1 } else { i + 2 }
+            if o < d.len {
+                let open = d[o]
+                let shut = closer(open)
+                let deep: u64 = 1
+                i = o + 1
+                if n != 'w' && n != 'i' && n != 'q' {
+                    i = ruby_text(d, i, Quote { open, shut, deep }, mut depths, mut quotes, depth)
+                    deep = 0
+                }
+                while i < d.len && deep > 0 { if d[i] == '\\' { i += 1 } else if d[i] == shut { deep -= 1 } else if d[i] == open { deep += 1 }; i += 1 }
+                i = std.num.min(i, d.len)
+            } else { i += 1 }
+            kind = .Text
+        } else if ruby && b == ':' && (prev.end < i || !value_before) && is_operator(n) {
+            i += 1
+            i += op_len(d, i)
+            kind = .Text
+        } else if ruby && b == '?' && (!value_before || (argument && n == '#')) && n > ' ' && (n == '\\' || i + 2 >= d.len || !is_word(d[i + 2])) {
+            i += if n == '\\' { 3u64 } else { 2u64 }
+            kind = .Text
+        } else if ruby && b == ':' && (n == '"' || n == '\'') && (prev.end < i || !value_before) {
+            i = if n == '"' { ruby_text(d, i + 2, Quote { open: n, shut: n, deep: 1 }, mut depths, mut quotes, depth) } else { after_string(d, i + 1, false, false) }
+            kind = .Text
+        } else if ruby && b == ':' && is_word(n) && (prev.end < i || (!value_before && prev.code != 58)) {
+            i += 1
+            while i < d.len && (is_word(d[i]) || d[i] == '?' || d[i] == '!') { i += 1 }
+            kind = .Text
+        } else if ruby && b == '<' && n == '<' && i + 3 < d.len && (d[i + 2] == '~' || d[i + 2] == '-' || (prev.kind != Kind.Class && opens_heredoc(d, i, value_before, argument))) {
+            i += 2
+            if d[i] == '~' || d[i] == '-' { i += 1 }
+            let quoted = i < d.len && (d[i] == '\'' || d[i] == '"' || d[i] == '`')
+            if quoted { i += 1 }
+            let s = i
+            while i < d.len && (if quoted { d[i] != d[s - 1] && d[i] != '\n' } else { is_word(d[i]) }) { i += 1 }
+            if i > s { heredoc.push((s, i, quoted && d[s - 1] == '\'')) }
+            if quoted && i < d.len { i += 1 }
+            kind = .Text
+        } else {
+            i += op_len(d, i)
+            // `a ?: b`: `b` when `a` is empty.
+            if b == '?' && n == ':' && i == start + 1 && (l.tongue & (C | CPP | KOTLIN | PHP)) != 0 && !(i + 1 < d.len && d[i + 1] == ':') { i += 1 }
+            for k in start..i { code = code * 256 + d[k].to_u64() }
+            if code == 63 && n == ' ' && i + 2 < d.len && d[i + 1] == ':' && d[i + 2] != ':' && (l.tongue & (C | CPP)) != 0 { i += 2; code = ELVIS }
+            if l.tongue == RUST && !value_before && prev.code != 62 && code == 124 { code = CLOSURE }
+            if l.tongue == RUST && !value_before && prev.code != 62 && code == OR { code = BARE_CLOSURE }
+            // Two early returns.
+            if l.tongue == RUST && code == NULLISH { code = 63 }
+            // Swift: the end of an optional type, `a?? = b`.
+            if l.tongue == SWIFT && code == NULLISH && prev.end == start && i < d.len && !is_word(d[i]) { code = 63 }
+            // Two pointers, not a power.
+            if code == 0x2A2A && (l.tongue & (C | CPP | GO | RUST)) != 0 { code = 42 }
+            // Not a condition: `&&label` in C, `&&x` in Rust, `T&& x` in C++.
+            if code == AND && (l.tongue & (C | CPP | RUST)) != 0 && (!(value_before || prev.code == INCREMENT || prev.code == DECREMENT) || (l.tongue == CPP && (prev.end == start) != (i < d.len && d[i] != ' '))) { code = 38 }
+            if b == '{' { depth += 1 }
+            if b == '}' && depth > 0 { depth -= 1 }
+            if l.jsx && code == 60 && (tags.len() == 0 || last(tags) != depth) && (!value_before || last(elements) == depth) && opens_element(d, start) { tags.push(depth) }
+            else if code == 60 && tags.len() > 0 && last(tags) == depth { angles += 1 }
+            else if code == 62 && tags.len() > 0 && last(tags) == depth && angles > 0 { angles -= 1 }
+            else if code == 62 && tags.len() > 0 && last(tags) == depth {
+                tags.truncate(tags.len() - 1)
+                if prev.code != 47 { elements.push(depth) }
+            }
+        }
+        i = std.num.min(i, d.len)
+        for k in start..i { if d[k] == '\n' { line += 1; line_start = k + 1 } }
+        out.push(Token { kind, code, text: hash(d[start..i]), start, end: i, line: at_line, last: line, column, first })
+        first = false
+    }
+    out
+}
+
+/// Swift: byte after the string at `i`, `"..."`, `#"..."#` or three quotes. The code of each `\\(...)` goes in `holes`.
+fn swift_string(d: [u8], i: u64, mut holes: Vec<(u64, u64)>) -> u64 {
+    let q = i
+    while q < d.len && d[q] == '#' { q += 1 }
+    let hashes = q - i
+    if q >= d.len || d[q] != '"' { return i + 1 }
+    let quotes: u64 = if q + 2 < d.len && d[q + 1] == '"' && d[q + 2] == '"' { 3 } else { 1 }
+    let j = q + quotes
+    while j < d.len {
+        if d[j] == '\n' && quotes == 1 { holes.truncate(0); return i + 1 }
+        if d[j] == '\\' && repeats(d, j + 1, '#', hashes) {
+            let open = j + 1 + hashes
+            if open < d.len && d[open] == '(' {
+                let shut = after_parens(d, open + 1)
+                holes.push((open + 1, shut))
+                j = shut + 1
+            } else { j = open + 1 }
+            continue
+        }
+        if d[j] == '"' && repeats(d, j, '"', quotes) && repeats(d, j + quotes, '#', hashes) { return j + quotes + hashes }
+        j += 1
+    }
+    d.len
+}
+
+fn starts_at(d: [u8], i: u64, s: str) -> bool {
+    for k in 0..s.len() { if i + k >= d.len || d[i + k] != s.byte(k) { return false } }
+    true
+}
+
+fn repeats(d: [u8], i: u64, b: u8, times: u64) -> bool {
+    for k in 0..times { if i + k >= d.len || d[i + k] != b { return false } }
+    true
+}
+
+/// Swift: the `)` that closes the code starting at `i`, or the end of the file.
+fn after_parens(d: [u8], i: u64) -> u64 {
+    let depth: u64 = 0
+    let j = i
+    while j < d.len {
+        if d[j] == '"' { let inner: Vec<(u64, u64)> = []; j = swift_string(d, j, mut inner); continue }
+        if d[j] == '(' { depth += 1 }
+        if d[j] == ')' { if depth == 0 { return j }; depth -= 1 }
+        j += 1
+    }
+    d.len
+}
+
+/// Rust: byte after the raw string `#"..."#` at `i`, or `i` when there is none.
+fn after_hashes(d: [u8], i: u64) -> u64 {
+    let open = i
+    while open < d.len && d[open] == '#' { open += 1 }
+    if open >= d.len || d[open] != '"' { return i }
+    let j = open + 1
+    while j < d.len {
+        if d[j] == '"' {
+            let k = j + 1
+            while k < d.len && d[k] == '#' && k - j <= open - i { k += 1 }
+            if k - j > open - i { return k }
+        }
+        j += 1
+    }
+    d.len
+}
+
+/// Go: byte after a string in backticks, which has no escapes.
+fn after_raw(d: [u8], i: u64) -> u64 {
+    let j = i
+    while j < d.len && d[j] != '`' { j += 1 }
+    std.num.min(j + 1, d.len)
+}
+
+/// Skip template text from `i`. Stops after the closing backtick, or after `${` with the depth to return at.
+fn template_text(d: [u8], i: u64, mut depths: Vec<u64>, depth: u64) -> u64 {
+    let j = i
+    while j < d.len {
+        if d[j] == '\\' { j += 2; continue }
+        if d[j] == '`' { return j + 1 }
+        if d[j] == '$' && j + 1 < d.len && d[j + 1] == '{' { depths.push(depth); return j + 2 }
+        j += 1
+    }
+    d.len
+}
+
+/// Ends of the code and of the braces of the f-string hole whose code starts at `i`: `{code!r:>8}`.
+fn after_hole(d: [u8], i: u64, end: u64) -> (u64, u64) {
+    let deep: u64 = 0
+    let stop = end
+    let j = i
+    while j < end {
+        let b = d[j]
+        if b == '"' || b == '\'' { j = after_string(d, j, false, false); continue }
+        if b == '(' || b == '[' || b == '{' { deep += 1 }
+        else if b == ')' || b == ']' || b == '}' {
+            if deep == 0 { return (std.num.min(stop, j), j) }
+            deep -= 1
+        } else if deep == 0 && stop == end && (b == ':' || (b == '!' && (j + 1 == d.len || d[j + 1] != '='))) { stop = j }
+        j += 1
+    }
+    (end, end)
+}
+
+fn after_triple(d: [u8], i: u64) -> u64 {
+    let q = d[i]
+    let j = i + 3
+    while j + 2 < d.len {
+        if d[j] == '\\' { j += 2; continue }
+        if d[j] == q && d[j + 1] == q && d[j + 2] == q { return j + 3 }
+        j += 1
+    }
+    d.len
+}

@@ -1,0 +1,871 @@
+/// Complexity (flog) and structural duplication (flay) for any repository.
+namespace bflog
+
+pub struct Source { path: str, text: str, lang: bflog.lex.Lang, id: u64 }
+
+/// Text that is not scored but may use a function.
+pub struct Other { pub path: str, pub text: str }
+
+/// Files to score, the paths of code files left out (generated, minified, or not text), and the text of all files not scored.
+pub struct Files { pub scored: Vec<Source>, pub skipped: Vec<str>, pub others: Vec<Other> }
+
+pub struct Results { files: Files, funcs: Vec<bflog.scan.Func>, found: Vec<bflog.flay.Group>, tokens: u64 }
+
+pub struct Options { mode: str = "all", json: bool = false, top: u64 = 20, mass: u64 = 60, path: str = ".", since: str = "", rules: str = "", also: str = "" }
+
+const USAGE: str = "usage: bflog [flog|flay|all|unused|calls|inputs|purity|deps|paths|cohesion] [--json] [--top N] [--mass N] [--since REV] [--rules FILE] [--also FILE] [PATH]\nScores tracked files. --also names a file that lists others to read, as git ls-files -z prints them. --mass is the smallest duplicate to report, in tokens. Whole functions may be half as large.\nunused lists functions, classes, constants, types and files that no live code reaches by name.\n  --since lists only what changed since HEAD left REV: code that lost its last user, and new code without one.\ncalls lists Ruby calls whose arguments cannot fit the method.\ninputs lists Ruby code that uses a value from a request without a check of what it is.\npurity rates how much each function, class and file changes state or reaches outside, from pure to outside.\ndeps shows how files depend on each other: links against the usual direction, knots and hubs.\n  --since lists only new links against the direction, and those that close a circle.\n  --rules names a file with one line of folders for each layer, the top one first. A layer may use those below it.\npaths lists the objects that code reaches through, such as account.type in account.type.slug, and Ruby code that passes by a shortcut.\n  --since lists only new places that pass by a shortcut, and new things used behind an object that many files reach through. Code that moved is not new.\ncohesion lists classes, and files of functions, with methods that share no field and no call with the rest.\n  --since lists only new parts of a large class or file: two methods or more that share nothing with the others.\n"
+
+pub fn parse(args: [str]) -> Option<Options> {
+    let o = Options {}
+    let modes: u64 = 0
+    let paths: u64 = 0
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i].clone()
+        if a == "flog" || a == "flay" || a == "all" || a == "unused" || a == "calls" || a == "inputs" || a == "purity" || a == "deps" || a == "paths" || a == "cohesion" { o.mode = a; modes += 1 }
+        else if a == "--json" { o.json = true }
+        else if a == "--top" || a == "--mass" {
+            i += 1
+            if i >= args.len { return .None }
+            let n = std.num.parse_u64(args[i]) catch { _ => return .None }
+            if a == "--top" { o.top = n } else { o.mass = std.num.max(n, 8) }
+        }
+        else if a == "--since" || a == "--rules" || a == "--also" {
+            i += 1
+            if i >= args.len || args[i].len() == 0 { return .None }
+            if a == "--since" { o.since = args[i].clone() } else if a == "--rules" { o.rules = args[i].clone() } else { o.also = args[i].clone() }
+        }
+        else if a.starts_with("-") { return .None }
+        else { o.path = a; paths += 1 }
+        i += 1
+    }
+    if modes > 1 || paths > 1 { return .None }
+    if o.since.len() > 0 && o.mode != "unused" && o.mode != "deps" && o.mode != "paths" && o.mode != "cohesion" { return .None }
+    if o.rules.len() > 0 && o.mode != "deps" { return .None }
+    .Some(o)
+}
+
+/// Generated and minified files would drown out the code people write.
+fn readable(s: str) -> bool {
+    if s.len() > 1_048_576 { return false }
+    let run: u64 = 0
+    let d: [u8] = s
+    for b in d { if b == '\n' { run = 0 } else { run += 1; if run > 5000 { return false } } }
+    true
+}
+
+/// Splits files into those to score and those to leave out. A file without text was not read, or is not UTF-8.
+pub fn sort_files(move read: Vec<(str, Option<str>)>) -> Files {
+    let out = Files { scored: [], skipped: [], others: [] }
+    for (path, content) in move read {
+        let .Some(lang) = bflog.lex.lang_of(path) else {
+            if move content is .Some(text) { out.others.push(Other { path: move path, text: move text }) } else if !may_open(path) { out.skipped.push(move path) }
+            continue
+        }
+        let .Some(text) = move content else { out.skipped.push(move path); continue }
+        if path.contains(".min.") || !readable(text) { out.skipped.push(path.clone()); out.others.push(Other { path: move path, text: move text }); continue }
+        out.scored.push(Source { path: move path, text: move text, lang, id: out.scored.len() })
+    }
+    move out
+}
+
+/// Whether `purity`, `deps`, `paths` and `cohesion` read the file: Ruby, JavaScript or TypeScript, and no test.
+pub fn is_ours(path: str) -> bool { if bflog.lex.lang_of(path) is .Some(l) { (l.web() || l.tongue == bflog.lex.RUBY) && !bflog.unused.is_test(path) } else { false } }
+
+/// The files that those reports would read, but could not.
+pub fn unread(files: Files) -> Vec<str> { let out: Vec<str> = []; for p in files.skipped { if is_ours(p) { out.push(p.clone()) } }; out }
+
+fn wanted(path: str) -> bool { bflog.lex.lang_of(path) is .Some(_) || may_open(path) }
+
+fn is_code(path: str) -> bool { bflog.lex.lang_of(path) is .Some(_) }
+
+/// `everything` also reads the files that are not code.
+fn load(o: Options, everything: bool) -> Files needs { std.sys.Fs } fails { git.Error, git.index.Error, std.sys.IoError, std.Malformed, NotRead } { sort_files(texts(o, everything)?) }
+
+/// The paths in a list from `git ls-files -z` that stay inside the folder.
+pub fn listed(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in list.split("\0") {
+        let leaves = path.len() == 0 || path.starts_with("/")
+        for part in path.split("/") { if part == ".." { leaves = true } }
+        if !leaves { out.push(path.clone()) }
+    }
+    out
+}
+
+fn texts(o: Options, everything: bool) -> Vec<(str, Option<str>)> needs { std.sys.Fs } fails { git.Error, git.index.Error, std.sys.IoError, std.Malformed, NotRead } {
+    let root = o.path
+    let read: Vec<(str, Option<str>)> = []
+    // Files that a sparse checkout leaves out.
+    let absent: Map<str, bool> = Map.new()
+    let present: Map<str, bool> = Map.new()
+    for path in git.index.tracked_under(root, git.index.Options { include_skip_worktree: false })? { present.insert(path.clone(), true) }
+    let paths = git.index.tracked_under(root, git.index.Options.default())?
+    let known: Map<str, bool> = Map.new()
+    for path in paths { known.insert(path.clone(), true); if present.lookup(path) is .None { absent.insert(path.clone(), true) } }
+    if o.also.len() > 0 {
+        let list = try { std.sys.Fs.read_text(o.also)? } catch { _ => fail NotRead.List }
+        // A linked folder can lead out of the repository.
+        let home = std.sys.Fs.resolve(root)?
+        for path in listed(list) { if known.lookup(path) is .None && try { std.sys.Fs.resolve(std.path.join(root, path))? == std.path.join(home, path) } catch { _ => false } { known.insert(path.clone(), true); paths.push(path.clone()) } }
+        paths.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    }
+    for path in paths {
+        if !everything && bflog.lex.lang_of(path) is .None { continue }
+        if !wanted(path) { read.push((path.clone(), .None)); continue }
+        let full = std.path.join(root, path)
+        if !try { std.sys.Fs.exists(full)? } catch { _ => true } {
+            // One that is deleted uses nothing any more.
+            if absent.lookup(path) is .Some(_) { read.push((path.clone(), .None)) }
+            continue
+        }
+        // A link can lead to a file that is not tracked.
+        if try { std.sys.Fs.lstat(full)?.kind == std.sys.FileKind.Symlink } catch { _ => false } { continue }
+        let text: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch { _ => .None }
+        read.push((path.clone(), move text))
+    }
+    read
+}
+
+fn fixed(x: f64) -> str {
+    let n = (x * 10.0 + 0.5).to_u64()
+    "${n / 10}.${n % 10}"
+}
+
+fn quoted(mut out: std.bytes.Bytes, s: str) { std.json.push_str(mut out, s) }
+
+pub fn measure(move files: Files, mode: str, mass: u64) -> Results needs { std.tasks.Tasks } {
+    let reports = std.tasks.par_map_dynamic(files.scored.view_of(), 8, { s => bflog.scan.scan(s.text, s.lang, s.id, mass) })
+    let funcs: Vec<bflog.scan.Func> = []
+    let spans: Vec<bflog.scan.Span> = []
+    let tapes: Vec<bflog.copies.Tape> = []
+    let tokens: u64 = 0
+    for r in move reports {
+        let bflog.scan.Report { funcs: f, spans: s, tokens: t, tape } = move r
+        tapes.push(move tape)
+        tokens += t
+        for x in move f { funcs.push(move x) }
+        for x in s { spans.push(x) }
+    }
+    funcs.sort_by(|a: bflog.scan.Func, b: bflog.scan.Func| -> std.Ordering { let x = a.score(); let y = b.score(); if x > y { .Less } else if x < y { .Greater } else { .Equal } })
+    let found: Vec<bflog.flay.Group> = if mode == "flog" { [] } else { bflog.flay.all(move spans, bflog.copies.find(tapes.view_of(), mass), files.scored.len()) }
+    Results { files: move files, funcs: move funcs, found: move found, tokens }
+}
+
+@derive(Copy, Eq)
+enum NotRead { Rules, List }
+
+fn run(o: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { git.Error, git.index.Error, std.sys.IoError, std.Malformed, bflog.since.Problem, bflog.deps.Unclear, NotRead } {
+    let out = std.bytes.Bytes.new()
+    if o.mode == "deps" {
+        // Read first, so a mistake in the name shows at once.
+        let rules = if o.rules.len() == 0 { bflog.deps.Rules { layers: [] } } else { bflog.deps.rules(try { std.sys.Fs.read_text(o.rules)? } catch { _ => fail NotRead.Rules })? }
+        let now = texts(o, true)?
+        let before: Option<bflog.deps.Graph> = if o.since.len() > 0 { .Some(bflog.deps.read(sort_files(bflog.since.read(o.path, o.since, now.view_of(), wanted)?))) } else { .None }
+        let g = bflog.deps.read(sort_files(move now))
+        for folder in bflog.deps.unknown(g, rules) { std.sys.Stdio.eprintln("bflog: no code of ours in $folder, which ${o.rules} names") }
+        if before is .Some(old) {
+            let news = bflog.deps.compare(old, g, rules)
+            if o.json { deps_news_json(mut out, g, news.view_of()) } else { deps_news(mut out, o.top, g, news.view_of()) }
+        } else if o.json { deps_json(mut out, g, rules) } else { deps_table(mut out, o.top, g, rules) }
+        std.sys.Stdio.write_out(out.view_of())?
+        return
+    }
+    if o.mode == "paths" {
+        let now = texts(o, false)?
+        let before: Option<bflog.reach.Survey> = if o.since.len() > 0 { .Some(bflog.reach.read(sort_files(bflog.since.read(o.path, o.since, now.view_of(), is_code)?))) } else { .None }
+        let s = bflog.reach.read(sort_files(move now))
+        if before is .Some(old) {
+            let news = bflog.reach.compare(old, s)
+            if o.json { paths_news_json(mut out, s, news.view_of()) } else { paths_news(mut out, o.top, s, news.view_of()) }
+        } else if o.json { paths_json(mut out, s) } else { paths_table(mut out, o.top, s) }
+        std.sys.Stdio.write_out(out.view_of())?
+        return
+    }
+    if o.mode == "cohesion" {
+        let now = texts(o, false)?
+        let before: Option<bflog.cohesion.Survey> = if o.since.len() > 0 { .Some(bflog.cohesion.read(sort_files(bflog.since.read(o.path, o.since, now.view_of(), is_code)?))) } else { .None }
+        let s = bflog.cohesion.read(sort_files(move now))
+        if before is .Some(old) {
+            let news = bflog.cohesion.compare(old, s)
+            if o.json { cohesion_news_json(mut out, s, news.view_of()) } else { cohesion_news(mut out, o.top, s, news.view_of()) }
+        } else if o.json { cohesion_json(mut out, s) } else { cohesion_table(mut out, o.top, s) }
+        std.sys.Stdio.write_out(out.view_of())?
+        return
+    }
+    if o.since.len() > 0 {
+        let now = texts(o, true)?
+        let before = sort_files(bflog.since.read(o.path, o.since, now.view_of(), wanted)?)
+        let files = sort_files(move now)
+        let effects = bflog.since.compare(bflog.unused.survey(before), bflog.unused.survey(files))
+        if o.json { since_json(mut out, files, effects.view_of()) } else { since_table(mut out, o.top, files, effects.view_of()) }
+        std.sys.Stdio.write_out(out.view_of())?
+        return
+    }
+    if o.mode == "unused" {
+        let files = load(o, true)?
+        let found = bflog.unused.find(files)
+        if o.json { unused_json(mut out, files, found) } else { unused_table(mut out, o.top, files, found) }
+        std.sys.Stdio.write_out(out.view_of())?
+        return
+    }
+    if o.mode == "calls" {
+        let r = bflog.calls.find(load(o, false)?)
+        if o.json { calls_json(mut out, r) } else { calls_table(mut out, o.top, r) }
+        std.sys.Stdio.write_out(out.view_of())?
+        return
+    }
+    if o.mode == "inputs" {
+        let r = bflog.inputs.find(load(o, false)?)
+        if o.json { inputs_json(mut out, r) } else { inputs_table(mut out, o.top, r) }
+        std.sys.Stdio.write_out(out.view_of())?
+        return
+    }
+    if o.mode == "purity" {
+        // With `package.json`, which says what an import means.
+        let r = bflog.purity.find(load(o, true)?)
+        if o.json { purity_json(mut out, r) } else { purity_table(mut out, o.top, r) }
+        std.sys.Stdio.write_out(out.view_of())?
+        return
+    }
+    let r = measure(load(o, false)?, o.mode, o.mass)
+    if o.json { json(mut out, r) } else { table(mut out, o, r) }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+fn table(mut out: std.bytes.Bytes, o: Options, r: Results) {
+    let files = r.files.scored.view_of()
+    let funcs = r.funcs.view_of()
+    let found = r.found.view_of()
+    out.push_str("${files.len} files, ${funcs.len} functions, ${r.tokens} tokens\n")
+    if r.files.skipped.len() > 0 { out.push_str("${r.files.skipped.len()} code files skipped: generated, minified, not checked out or not UTF-8. --json lists them.\n") }
+    if o.mode != "flay" {
+        out.push_str("\nflog: hardest functions\n")
+        for i in 0..std.num.min(o.top, funcs.len) {
+            let f: view bflog.scan.Func = funcs[i]
+            out.push_str("  ${fixed(f.score())}  ${f.name}  ${files[f.file].path}:${f.line}-${f.end_line}\n")
+        }
+    }
+    if o.mode != "flog" {
+        out.push_str("\nflay: ${found.len} repeated shapes, most repeated code first\n")
+        for i in 0..std.num.min(o.top, found.len) {
+            let g: view bflog.flay.Group = found[i]
+            out.push_str("  ${g.score}  ${if g.exact { "identical" } else { "similar" }}  ${g.spans.len()} copies of ${g.mass} tokens\n")
+            for k in 0..std.num.min(g.spans.len(), 6) {
+                let s = g.spans[k]
+                out.push_str("      ${files[s.file].path}:${s.line}-${s.end_line}\n")
+            }
+            if g.spans.len() > 6 { out.push_str("      and ${g.spans.len() - 6} more\n") }
+        }
+    }
+}
+
+pub fn json(mut out: std.bytes.Bytes, r: Results) {
+    let files = r.files.scored.view_of()
+    let funcs = r.funcs.view_of()
+    let found = r.found.view_of()
+    out.push_str("{\"version\":\"bflog/1\",\"files\":${files.len},\"tokens\":${r.tokens},\"skipped\":[")
+    for i in 0..r.files.skipped.len() {
+        if i > 0 { out.push_byte(',') }
+        quoted(mut out, r.files.skipped[i])
+    }
+    out.push_str("],\"functions\":[")
+    for i in 0..funcs.len {
+        let f: view bflog.scan.Func = funcs[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"path\":"); quoted(mut out, files[f.file].path)
+        out.push_str(",\"name\":"); quoted(mut out, f.name)
+        out.push_str(",\"line\":${f.line},\"column\":${f.column},\"endLine\":${f.end_line},\"cyclomatic\":${f.cyclomatic},\"cognitive\":${f.cognitive},\"tokens\":${f.tokens},\"codeLines\":${f.code_lines},\"parameters\":${f.parameters},\"score\":${fixed(f.score())},\"assignments\":${fixed(f.a)},\"branches\":${fixed(f.b)},\"calls\":${fixed(f.c)}}")
+    }
+    out.push_str("],\"duplicates\":[")
+    for i in 0..found.len {
+        let g: view bflog.flay.Group = found[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"mass\":${g.mass},\"score\":${g.score},\"identical\":${g.exact},\"locations\":[")
+        for k in 0..g.spans.len() {
+            let s = g.spans[k]
+            if k > 0 { out.push_byte(',') }
+            out.push_str("{\"path\":"); quoted(mut out, files[s.file].path)
+            out.push_str(",\"line\":${s.line},\"endLine\":${s.end_line}}")
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}\n")
+}
+
+/// Whether a file may be read for names. Secrets may not, unless they are code, which the other reports read too.
+pub fn may_open(path: str) -> bool {
+    if bflog.lex.lang_of(path) is .Some(_) { return true }
+    let low = std.text.lower(path)
+    if low.contains("secret") || low.contains("credential") { return false }
+    let base = low.len()
+    while base > 0 && low.byte(base - 1) != '/' { base -= 1 }
+    let name = low[base..low.len()]
+    for start in [".env", ".dev.vars", ".npmrc", ".netrc", ".pypirc", ".pgpass", ".htpasswd", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "service-account", "service_account"] { if name.starts_with(start) { return false } }
+    for end in [".pem", ".key", ".p8", ".p12", ".pfx", ".tfvars", ".enc.yaml", ".enc.yml", ".enc.json"] { if name.ends_with(end) { return false } }
+    true
+}
+
+pub fn unused_json(mut out: std.bytes.Bytes, files: Files, found: [bflog.unused.Finding]) {
+    let rows: Vec<Row> = []
+    for f in found { rows.push(row(title(f.verdict), f)) }
+    rows_json(mut out, files, rows.view_of())
+}
+
+fn since_json(mut out: std.bytes.Bytes, files: Files, effects: [bflog.since.Effect]) {
+    let rows: Vec<Row> = []
+    for e in effects { rows.push(row(bflog.since.title(e.cause), e.finding)) }
+    rows_json(mut out, files, rows.view_of())
+}
+
+struct Row { group: str, text: str, place: str }
+
+fn row(group: str, f: bflog.unused.Finding) -> Row { Row { group: group.clone(), text: described(f), place: "${f.path}:${f.line}" } }
+
+/// The report in the shape that Repo Lens reads as `unused-exports`.
+fn rows_json(mut out: std.bytes.Bytes, files: Files, rows: [Row]) {
+    out.push_str("{\"version\":\"bflog/1\",\"skipped\":[")
+    for i in 0..files.skipped.len() {
+        if i > 0 { out.push_byte(',') }
+        quoted(mut out, files.skipped[i])
+    }
+    out.push_str("],\"findings\":[")
+    for i in 0..rows.len {
+        let r: view Row = rows[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"class\":"); quoted(mut out, r.group)
+        out.push_str(",\"symbol\":"); quoted(mut out, r.text)
+        out.push_str(",\"evidence\":"); quoted(mut out, r.place)
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+}
+
+fn title(v: bflog.unused.Verdict) -> str {
+    match v { .Unused => "Nothing uses it", .TestsOnly => "Only tests use it", .Doubtful => "Check by hand" }
+}
+
+pub fn described(f: bflog.unused.Finding) -> str { if f.why.len() > 0 { "${f.name} (${f.why})" } else { f.name.clone() } }
+
+fn unused_table(mut out: std.bytes.Bytes, top: u64, files: Files, found: [bflog.unused.Finding]) {
+    let rows: Vec<Row> = []
+    for f in found { rows.push(row(title(f.verdict), f)) }
+    rows_table(mut out, top, files, rows.view_of(), [title(.Unused), title(.TestsOnly), title(.Doubtful)])
+}
+
+fn since_table(mut out: std.bytes.Bytes, top: u64, files: Files, effects: [bflog.since.Effect]) {
+    let rows: Vec<Row> = []
+    for e in effects { rows.push(row(bflog.since.title(e.cause), e.finding)) }
+    rows_table(mut out, top, files, rows.view_of(), [bflog.since.title(.Lost), bflog.since.title(.Tested), bflog.since.title(.New)])
+}
+
+fn rows_table(mut out: std.bytes.Bytes, top: u64, files: Files, rows: [Row], groups: [str]) {
+    out.push_str("${files.scored.len()} files of code\n")
+    if files.skipped.len() > 0 { out.push_str("${files.skipped.len()} files not searched: generated, minified, not checked out, not UTF-8, or named like a secret. --json lists them.\n") }
+    for g in groups {
+        let n: u64 = 0
+        for r in rows { if r.group == g { n += 1 } }
+        out.push_str("\n$g: $n\n")
+        let shown: u64 = 0
+        for r in rows {
+            if r.group != g { continue }
+            if shown == top { out.push_str("  and ${n - shown} more\n"); break }
+            shown += 1
+            out.push_str("  ${r.text}  ${r.place}\n")
+        }
+    }
+}
+
+/// `other` is another place it is about, as `path:line`. It is not in the text, which so stays the same when lines move.
+struct Alert { rule: str, level: str, text: str, path: str, line: u64, other: str }
+
+/// `a.rb` and `12` for `a.rb:12`.
+fn split_place(place: str) -> (str, str) {
+    let n = place.len()
+    while n > 0 && place.byte(n - 1) != ':' { n -= 1 }
+    if n == 0 { (place.clone(), "") } else { (place[0..n - 1].clone(), place[n..place.len()].clone()) }
+}
+
+fn sarif_place(mut out: std.bytes.Bytes, path: str, line: str) {
+    out.push_str("{\"physicalLocation\":{\"artifactLocation\":{\"uri\":"); quoted(mut out, uri(path))
+    out.push_str("},\"region\":{\"startLine\":$line}}}")
+}
+
+/// SARIF, which Repo Lens and GitHub read. A path is a URI there.
+fn sarif(mut out: std.bytes.Bytes, alerts: [Alert], skipped: [str]) {
+    out.push_str("{\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"bflog\",\"version\":\"bflog/1\"}},\"results\":[")
+    for i in 0..alerts.len {
+        let a: view Alert = alerts[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"ruleId\":\"${a.rule}\",\"level\":\"${a.level}\",\"message\":{\"text\":"); quoted(mut out, a.text)
+        out.push_str("},\"locations\":["); sarif_place(mut out, a.path, "${a.line}")
+        if a.other.len() > 0 { let (path, line) = split_place(a.other); out.push_str("],\"relatedLocations\":["); sarif_place(mut out, path, line) }
+        out.push_str("]}")
+    }
+    out.push_str("],\"properties\":{\"skipped\":[")
+    for i in 0..skipped.len {
+        if i > 0 { out.push_byte(',') }
+        quoted(mut out, skipped[i])
+    }
+    out.push_str("]}}]}\n")
+}
+
+pub fn calls_json(mut out: std.bytes.Bytes, r: bflog.calls.Result) {
+    let alerts: Vec<Alert> = []
+    for w in r.wrong { alerts.push(Alert { rule: "ruby-wrong-arguments", level: "error", text: "${w.call} ${w.why} (${split_place(w.target).0})", path: w.path.clone(), line: w.line, other: w.target.clone() }) }
+    sarif(mut out, alerts.view_of(), r.skipped.view_of())
+}
+
+/// What a risk says: the code, the values it fails for, and where they come in.
+fn told(r: bflog.inputs.Risk, from: str) -> str { "${r.what} fails if the request value is ${r.why}${if from.len() > 0 { " (from $from)" } else { "" }}" }
+
+pub fn inputs_json(mut out: std.bytes.Bytes, r: bflog.inputs.Result) {
+    let alerts: Vec<Alert> = []
+    for x in r.risks { alerts.push(Alert { rule: "ruby-unchecked-input", level: if x.likely { "warning" } else { "note" }, text: told(x, split_place(x.from).0), path: x.path.clone(), line: x.line, other: x.from.clone() }) }
+    sarif(mut out, alerts.view_of(), r.skipped.view_of())
+}
+
+fn inputs_table(mut out: std.bytes.Bytes, top: u64, r: bflog.inputs.Result) {
+    out.push_str("${r.methods} Ruby methods read\n")
+    if r.skipped.len() > 0 { out.push_str("${r.skipped.len()} Ruby files skipped: not UTF-8. --json lists them.\n") }
+    for likely in [true, false] {
+        let n: u64 = 0
+        for x in r.risks { if x.likely == likely { n += 1 } }
+        out.push_str("\n${if likely { "Fails if the value is missing" } else { "Fails if the value has another type" }}: $n\n")
+        let shown: u64 = 0
+        for x in r.risks {
+            if x.likely != likely { continue }
+            if shown == top { out.push_str("  and ${n - shown} more\n"); break }
+            shown += 1
+            out.push_str("  ${x.path}:${x.line}  ${told(x, x.from)}\n")
+        }
+    }
+}
+
+fn uri(path: str) -> str {
+    let hex: [u8] = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = path
+    for b in d {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '-' || b == '_' || b == '~' { out.push_byte(b); continue }
+        out.push_byte('%')
+        out.push_byte(hex[(b / 16).to_u64()])
+        out.push_byte(hex[(b % 16).to_u64()])
+    }
+    out.to_str() catch { _ => path.clone() }
+}
+
+fn calls_table(mut out: std.bytes.Bytes, top: u64, r: bflog.calls.Result) {
+    out.push_str("${r.checked} Ruby calls checked, ${r.wrong.len()} cannot work\n")
+    if r.skipped.len() > 0 { out.push_str("${r.skipped.len()} Ruby files skipped: not UTF-8. --json lists them.\n") }
+    for i in 0..std.num.min(top, r.wrong.len()) {
+        let w: view bflog.calls.Wrong = r.wrong[i]
+        out.push_str("  ${w.path}:${w.line}  ${w.call} ${w.why}  ${w.target}\n")
+    }
+    if r.wrong.len() > top { out.push_str("  and ${r.wrong.len() - top} more\n") }
+}
+
+/// `A::B#c`, `A::B.c` for a method of the class itself, or `c`.
+fn unit_name(u: bflog.purity.Unit) -> str { if u.class.len() == 0 { u.name.clone() } else { "${u.class}${if u.single { "." } else { "#" }}${u.name}" } }
+
+pub fn purity_json(mut out: std.bytes.Bytes, r: bflog.purity.Result) {
+    out.push_str("{\"version\":\"bflog/1\",\"skipped\":[")
+    for i in 0..r.skipped.len() {
+        if i > 0 { out.push_byte(',') }
+        quoted(mut out, r.skipped[i])
+    }
+    out.push_str("],\"functions\":[")
+    for i in 0..r.units.len() {
+        let u: view bflog.purity.Unit = r.units[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"path\":"); quoted(mut out, u.path)
+        out.push_str(",\"name\":"); quoted(mut out, unit_name(u))
+        out.push_str(",\"line\":${u.line},\"endLine\":${u.end_line},\"codeLines\":${u.lines},\"decisions\":${u.decisions},\"effects\":${u.effects},\"localChanges\":${u.changes}")
+        out.push_str(",\"guess\":\"${bflog.purity.title(u.guess)}\",\"worst\":\"${bflog.purity.title(u.worst)}\",\"why\":"); quoted(mut out, u.why)
+        out.push_str(",\"notes\":[${std.text.join(notes(u), ",")}],\"unidentified\":"); quoted(mut out, u.open)
+        out.push_byte('}')
+    }
+    out.push_str("],\"modules\":[")
+    for i in 0..r.modules.len() {
+        let m: view bflog.purity.Module = r.modules[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"path\":"); quoted(mut out, m.path)
+        out.push_str(",\"name\":"); quoted(mut out, m.name)
+        out.push_str(",\"functions\":${m.functions},\"codeLines\":${m.lines},\"guess\":${m.guess},\"worst\":${m.worst},\"levels\":[")
+        for k in 0..m.levels.len() { out.push_str("${if k > 0 { "," } else { "" }}${m.levels[k]}") }
+        out.push_str("]}")
+    }
+    // Places in the list of functions.
+    out.push_str("],\"mixed\":[")
+    for i in 0..r.mixed.len() { out.push_str("${if i > 0 { "," } else { "" }}${r.mixed[i]}") }
+    out.push_str("]}\n")
+}
+
+fn notes(u: bflog.purity.Unit) -> Vec<str> {
+    let out: Vec<str> = []
+    if u.notes & bflog.purity.LOGS != 0 { out.push("\"logs\"") }
+    if u.notes & bflog.purity.CLOCK != 0 { out.push("\"clock\"") }
+    out
+}
+
+fn padded(s: str, width: u64) -> str { let out = s.clone(); while out.len() < width { out = " $out" }; out }
+
+fn shares(counts: [u64], all: u64) -> str {
+    let out = ""
+    for n in counts { out = "$out${padded("${(n * 100 + all / 2) / std.num.max(all, 1)}%", 9)}" }
+    out
+}
+
+/// Modules with fewer functions say little about how code is arranged.
+const MANY: u64 = 5
+
+pub fn purity_table(mut out: std.bytes.Bytes, top: u64, r: bflog.purity.Result) {
+    let guess: Vec<u64> = Vec.filled<u64>(bflog.purity.LEVELS, 0)
+    let worst: Vec<u64> = Vec.filled<u64>(bflog.purity.LEVELS, 0)
+    for u in r.units { guess[u.guess_level()] += 1; worst[u.worst_level()] += 1 }
+    out.push_str("${r.units.len()} functions in Ruby, JavaScript and TypeScript, without tests\n")
+    skipped_line(mut out, r.skipped.view_of())
+    out.push_str("\n                 pure    reads      own   others  outside\n")
+    out.push_str("  best guess ${shares(guess.view_of(), r.units.len())}\n  at worst   ${shares(worst.view_of(), r.units.len())}\n")
+    out.push_str("  pure: only calculates. reads: also reads state. own: changes its object. others: changes what others hold. outside: database, network, files, page.\n")
+    let wide: Vec<u64> = []
+    for i in 0..r.modules.len() { if r.modules[i].functions >= MANY { wide.push(i) } }
+    out.push_str("\n${wide.len()} classes and files with $MANY functions or more, by the share of their code that changes something: best guess, at worst\n")
+    let ends = std.num.min(top, wide.len())
+    out.push_str("Most changing:\n")
+    for i in 0..ends { module_row(mut out, r.modules[wide[i]]) }
+    out.push_str("Purest:\n")
+    for i in 0..std.num.min(ends, wide.len() - ends) { module_row(mut out, r.modules[wide[wide.len() - 1 - i]]) }
+    out.push_str("\n${r.mixed.len()} functions mix decisions with changes, the most tangled first\n")
+    for i in 0..std.num.min(top, r.mixed.len()) {
+        let u: view bflog.purity.Unit = r.units[r.mixed[i]]
+        out.push_str("  ${u.decisions} decisions, ${u.effects} changes  ${unit_name(u)}  ${u.path}:${u.line}-${u.end_line}\n")
+    }
+}
+
+fn module_row(mut out: std.bytes.Bytes, m: bflog.purity.Module) {
+    out.push_str("${padded("${m.guess}%", 6)}${padded("${m.worst}%", 6)}  ${if m.name.len() > 0 { "${m.name}  " } else { "" }}${m.path}  ${m.functions} functions, ${m.lines} lines\n")
+}
+
+/// `1 link`, `2 links`
+fn counted(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+fn skipped_line(mut out: std.bytes.Bytes, skipped: [str]) { if skipped.len > 0 { out.push_str("${counted(skipped.len, "file")} skipped: generated, minified, not checked out or not UTF-8. --json lists them.\n") } }
+
+fn deps_head(mut out: std.bytes.Bytes, g: bflog.deps.Graph) {
+    out.push_str("${g.files.len()} files in Ruby, JavaScript and TypeScript, without tests, and ${g.links.len()} links between them\n")
+    skipped_line(mut out, g.skipped.view_of())
+    if g.unclear > 0 { out.push_str("${g.unclear} uses may mean one of several files, and are left out.\n") }
+}
+
+pub fn deps_table(mut out: std.bytes.Bytes, top: u64, g: bflog.deps.Graph, rules: bflog.deps.Rules) {
+    deps_head(mut out, g)
+    out.push_str("On average a file leads to ${bflog.deps.spread(g)}% of the others, directly or through others.\n")
+    let pairs = bflog.deps.against(g, rules)
+    let all: u64 = 0
+    for p in pairs { all += p.links.len() }
+    out.push_str("\n${counted(all, "link")} against the ${if rules.layers.len() > 0 { "rules or the usual direction" } else { "usual direction" }}${if pairs.len() > 1 { ", the clearest first" } else { "" }}\n")
+    for i in 0..std.num.min(top, pairs.len()) {
+        let p: view bflog.deps.Pair = pairs[i]
+        out.push_str("  ${p.from} -> ${p.to}: ${p.links.len()}, against ${p.other} the other way${if p.ruled { ", by the rules" } else { "" }}\n")
+        for k in 0..std.num.min(p.links.len(), 6) {
+            let l: view bflog.deps.Link = g.links[p.links[k]]
+            out.push_str("      ${g.files[l.from]}:${l.line} -> ${g.files[l.to]}${if l.types { "  types only" } else { "" }}\n")
+        }
+        if p.links.len() > 6 { out.push_str("      and ${p.links.len() - 6} more\n") }
+    }
+    if pairs.len() > top { out.push_str("  and ${counted(pairs.len() - top, "more pair")} of folders\n") }
+    let knots = bflog.deps.knots(g)
+    out.push_str("\n${counted(knots.len(), "knot")}: files that all lead to each other, imports of types left out\n")
+    for i in 0..std.num.min(top, knots.len()) {
+        let k: view bflog.deps.Knot = knots[i]
+        out.push_str("  ${k.files.len()} files${if k.key != bflog.params.NONE { ". Without ${g.files[k.key]} ${if k.left > 1 { "the largest left has ${k.left}" } else { "it comes apart" }}" } else { "" }}\n      ${bflog.deps.told(g, k.circle.view_of())}\n")
+    }
+    if knots.len() > top { out.push_str("  and ${knots.len() - top} more\n") }
+    let hubs = bflog.deps.hubs(g)
+    out.push_str("\nHubs: files with the most links in and out\n")
+    for i in 0..std.num.min(top, hubs.len()) { out.push_str("  used by ${hubs[i].users}, uses ${hubs[i].uses}  ${g.files[hubs[i].file]}\n") }
+}
+
+pub fn deps_news(mut out: std.bytes.Bytes, top: u64, g: bflog.deps.Graph, news: [bflog.deps.News]) {
+    deps_head(mut out, g)
+    for cause in [bflog.deps.Cause.Turned, bflog.deps.Cause.Closing] {
+        let n: u64 = 0
+        for x in news { if x.cause == cause { n += 1 } }
+        out.push_str("\n${if cause == bflog.deps.Cause.Turned { "New links against the direction" } else { "New links that close a circle" }}: $n\n")
+        let shown: u64 = 0
+        for x in news {
+            if x.cause != cause { continue }
+            if shown == top { out.push_str("  and ${n - shown} more\n"); break }
+            shown += 1
+            out.push_str("  ${x.path}:${x.line}  ${x.text}\n")
+        }
+    }
+}
+
+pub fn deps_news_json(mut out: std.bytes.Bytes, g: bflog.deps.Graph, news: [bflog.deps.News]) {
+    let alerts: Vec<Alert> = []
+    for x in news { alerts.push(Alert { rule: if x.cause == bflog.deps.Cause.Turned { "dependency-direction" } else { "dependency-circle" }, level: "note", text: x.text.clone(), path: x.path.clone(), line: x.line, other: "" }) }
+    sarif(mut out, alerts.view_of(), g.skipped.view_of())
+}
+
+fn list_paths(mut out: std.bytes.Bytes, paths: [str], ids: [u64]) {
+    out.push_byte('[')
+    for i in 0..ids.len { if i > 0 { out.push_byte(',') }; quoted(mut out, paths[ids[i]]) }
+    out.push_byte(']')
+}
+
+fn list_links(mut out: std.bytes.Bytes, g: bflog.deps.Graph, ids: [u64]) {
+    out.push_byte('[')
+    for i in 0..ids.len {
+        let l: view bflog.deps.Link = g.links[ids[i]]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"path\":"); quoted(mut out, g.files[l.from])
+        out.push_str(",\"line\":${l.line},\"to\":"); quoted(mut out, g.files[l.to])
+        out.push_str(",\"typesOnly\":${l.types}}")
+    }
+    out.push_byte(']')
+}
+
+pub fn deps_json(mut out: std.bytes.Bytes, g: bflog.deps.Graph, rules: bflog.deps.Rules) {
+    out.push_str("{\"version\":\"bflog/1\",\"files\":${g.files.len()},\"unclear\":${g.unclear},\"spread\":${bflog.deps.spread(g)},\"skipped\":[")
+    for i in 0..g.skipped.len() { if i > 0 { out.push_byte(',') }; quoted(mut out, g.skipped[i]) }
+    out.push_str("],\"against\":[")
+    let pairs = bflog.deps.against(g, rules)
+    for i in 0..pairs.len() {
+        let p: view bflog.deps.Pair = pairs[i]
+        out.push_str("${if i > 0 { "," } else { "" }}{\"from\":"); quoted(mut out, p.from)
+        out.push_str(",\"to\":"); quoted(mut out, p.to)
+        out.push_str(",\"otherWay\":${p.other},\"byRules\":${p.ruled},\"links\":"); list_links(mut out, g, p.links.view_of())
+        out.push_byte('}')
+    }
+    out.push_str("],\"knots\":[")
+    let knots = bflog.deps.knots(g)
+    for i in 0..knots.len() {
+        let k: view bflog.deps.Knot = knots[i]
+        out.push_str("${if i > 0 { "," } else { "" }}{\"files\":"); list_paths(mut out, g.files.view_of(), k.files.view_of())
+        if k.key != bflog.params.NONE { out.push_str(",\"without\":{\"path\":"); quoted(mut out, g.files[k.key]); out.push_str(",\"largestLeft\":${k.left}}") }
+        out.push_str(",\"circle\":"); list_links(mut out, g, k.circle.view_of())
+        out.push_byte('}')
+    }
+    out.push_str("],\"hubs\":[")
+    let hubs = bflog.deps.hubs(g)
+    for i in 0..hubs.len() {
+        out.push_str("${if i > 0 { "," } else { "" }}{\"path\":"); quoted(mut out, g.files[hubs[i].file])
+        out.push_str(",\"usedBy\":${hubs[i].users},\"uses\":${hubs[i].uses}}")
+    }
+    let every: Vec<u64> = []
+    for i in 0..g.links.len() { every.push(i) }
+    out.push_str("],\"links\":"); list_links(mut out, g, every.view_of())
+    out.push_str("}\n")
+}
+
+fn paths_head(mut out: std.bytes.Bytes, s: bflog.reach.Survey) {
+    out.push_str("${s.paths.len()} files in Ruby, JavaScript and TypeScript, without tests\n")
+    skipped_line(mut out, s.skipped.view_of())
+}
+
+/// Code in fewer files that reaches through an object says little about how it is made.
+const SOME: u64 = 5
+
+pub fn paths_table(mut out: std.bytes.Bytes, top: u64, s: bflog.reach.Survey) {
+    paths_head(mut out, s)
+    let objects = bflog.reach.objects(s)
+    let n: u64 = 0
+    let mixed = false
+    for o in objects { if o.files >= SOME { n += 1 }; if !o.web { mixed = true } }
+    out.push_str("\n${counted(n, "object")} that $SOME files or more reach through, and what they use behind it\n")
+    for i in 0..std.num.min(top, n) {
+        let o: view bflog.reach.Object = objects[i]
+        let things: Vec<str> = []
+        for k in 0..std.num.min(o.things.len(), 5) { things.push("${o.things[k].0} ${o.things[k].1}") }
+        out.push_str("  ${o.name}${if o.web && mixed { " (JavaScript, TypeScript)" } else { "" }}  ${o.files} files, ${counted(o.places.len(), "place")}, ${counted(o.things.len(), "name")}: ${std.text.join(things, ", ")}${if o.things.len() > 5 { ", ..." } else { "" }}\n")
+    }
+    if n > top { out.push_str("  and ${n - top} more\n") }
+    let passed = bflog.reach.passed(s)
+    let all: u64 = 0
+    for p in passed { all += p.places.len() }
+    out.push_str("\n${counted(all, "place")} in Ruby that spell${if all == 1 { "s" } else { "" }} out a path with a shortcut\n")
+    for i in 0..std.num.min(top, passed.len()) {
+        let p: view bflog.reach.Passed = passed[i]
+        out.push_str("  ${p.path}: ${p.instead} does this, ${p.home.path}:${p.home.line}\n")
+        for k in 0..std.num.min(p.places.len(), 6) { out.push_str("      ${p.places[k].path}:${p.places[k].line}\n") }
+        if p.places.len() > 6 { out.push_str("      and ${p.places.len() - 6} more\n") }
+    }
+    if passed.len() > top { out.push_str("  and ${counted(passed.len() - top, "more shortcut")}\n") }
+}
+
+fn list_places(mut out: std.bytes.Bytes, places: [bflog.reach.Place]) {
+    out.push_byte('[')
+    for i in 0..places.len { out.push_str("${if i > 0 { "," } else { "" }}{\"path\":"); quoted(mut out, places[i].path); out.push_str(",\"line\":${places[i].line}}") }
+    out.push_byte(']')
+}
+
+pub fn paths_json(mut out: std.bytes.Bytes, s: bflog.reach.Survey) {
+    out.push_str("{\"version\":\"bflog/1\",\"files\":${s.paths.len()},\"skipped\":[")
+    for i in 0..s.skipped.len() { if i > 0 { out.push_byte(',') }; quoted(mut out, s.skipped[i]) }
+    out.push_str("],\"objects\":[")
+    let objects = bflog.reach.objects(s)
+    for i in 0..objects.len() {
+        let o: view bflog.reach.Object = objects[i]
+        out.push_str("${if i > 0 { "," } else { "" }}{\"object\":"); quoted(mut out, o.name)
+        out.push_str(",\"language\":\"${if o.web { "JavaScript/TypeScript" } else { "Ruby" }}\",\"files\":${o.files},\"things\":[")
+        for k in 0..o.things.len() { out.push_str("${if k > 0 { "," } else { "" }}{\"name\":"); quoted(mut out, o.things[k].0); out.push_str(",\"places\":${o.things[k].1}}") }
+        out.push_str("],\"locations\":"); list_places(mut out, o.places.view_of())
+        out.push_byte('}')
+    }
+    out.push_str("],\"shortcuts\":[")
+    let passed = bflog.reach.passed(s)
+    for i in 0..passed.len() {
+        let p: view bflog.reach.Passed = passed[i]
+        out.push_str("${if i > 0 { "," } else { "" }}{\"spelledOut\":"); quoted(mut out, p.path)
+        out.push_str(",\"shortcut\":"); quoted(mut out, p.instead)
+        out.push_str(",\"path\":"); quoted(mut out, p.home.path)
+        out.push_str(",\"line\":${p.home.line},\"locations\":"); list_places(mut out, p.places.view_of())
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+}
+
+pub fn paths_news(mut out: std.bytes.Bytes, top: u64, s: bflog.reach.Survey, news: [bflog.reach.News]) {
+    paths_head(mut out, s)
+    out.push_str("Counted over the whole repository: code that moved, or took the place of the same path elsewhere, is not new.\n")
+    for cause in [bflog.reach.Cause.Passing, bflog.reach.Cause.Reach] {
+        let n: u64 = 0
+        for x in news { if x.cause == cause { n += 1 } }
+        out.push_str("\n${if cause == bflog.reach.Cause.Passing { "New places that pass by a shortcut" } else { "New things used behind an object that many files reach through" }}: $n\n")
+        let shown: u64 = 0
+        for x in news {
+            if x.cause != cause { continue }
+            if shown == top { out.push_str("  and ${n - shown} more\n"); break }
+            shown += 1
+            out.push_str("  ${x.path}:${x.line}  ${x.text}\n")
+        }
+    }
+}
+
+pub fn paths_news_json(mut out: std.bytes.Bytes, s: bflog.reach.Survey, news: [bflog.reach.News]) {
+    let alerts: Vec<Alert> = []
+    for x in news { alerts.push(Alert { rule: if x.cause == bflog.reach.Cause.Passing { "path-shortcut" } else { "path-reach" }, level: "note", text: x.text.clone(), path: x.path.clone(), line: x.line, other: "" }) }
+    sarif(mut out, alerts.view_of(), s.skipped.view_of())
+}
+
+fn cohesion_head(mut out: std.bytes.Bytes, s: bflog.cohesion.Survey) {
+    out.push_str("${s.files} files in Ruby, JavaScript and TypeScript, without tests\n")
+    skipped_line(mut out, s.skipped.view_of())
+}
+
+/// `Account  a.rb`, or only the file.
+fn unit_title(u: bflog.cohesion.Unit) -> str { if u.name.len() == 0 { u.path.clone() } else { "${u.name}${if u.loose { " (methods of the class itself)" } else { "" }}  ${u.path}:${u.line}" } }
+
+fn named_members(u: bflog.cohesion.Unit, ids: [u64]) -> str {
+    let names: Vec<str> = []
+    for k in 0..std.num.min(ids.len, 6) { names.push(u.members[ids[k]].name.clone()) }
+    "${std.text.join(names, ", ")}${if ids.len > 6 { ", ..." } else { "" }}"
+}
+
+/// How many methods are in parts of two or more besides the largest.
+fn apart(u: bflog.cohesion.Unit) -> u64 { let n: u64 = 0; for p in 1..u.parts.len() { if u.parts[p].len() > 1 { n += u.parts[p].len() } }; n }
+
+/// The largest part of this many methods is looked at for groups.
+const LUMP: u64 = 30
+
+pub fn cohesion_table(mut out: std.bytes.Bytes, top: u64, s: bflog.cohesion.Survey) {
+    cohesion_head(mut out, s)
+    for loose in [false, true] {
+        let rows: Vec<u64> = []
+        let all: u64 = 0
+        for i in 0..s.units.len() {
+            let u: view bflog.cohesion.Unit = s.units[i]
+            if u.loose != loose || u.members.len() < bflog.cohesion.MANY { continue }
+            all += 1
+            if apart(u) > 0 { rows.push(i) }
+        }
+        let sizes: Vec<u64> = []
+        for u in s.units { sizes.push(apart(u)) }
+        rows.sort_by(|a: u64, b: u64| -> std.Ordering { if sizes[a] != sizes[b] { if sizes[a] > sizes[b] { .Less } else { .Greater } } else if a < b { .Less } else { .Greater } })
+        let what = if loose { "files and Ruby classes with ${bflog.cohesion.MANY} functions or more that need no object" } else { "classes with ${bflog.cohesion.MANY} methods or more" }
+        out.push_str("\n${rows.len()} of $all $what have parts, of two or more, that share no field and no call with the rest\n")
+        for r in 0..std.num.min(top, rows.len()) {
+            let u: view bflog.cohesion.Unit = s.units[rows[r]]
+            let alone: u64 = 0
+            for p in u.parts { if p.len() == 1 { alone += 1 } }
+            out.push_str("  ${unit_title(u)}\n      ${u.parts[0].len()} of ${u.members.len()} belong together${if alone > 0 { ", $alone stand alone" } else { "" }}. Parts of their own:\n")
+            let shown: u64 = 0
+            for p in 1..u.parts.len() {
+                if u.parts[p].len() < 2 { break }
+                if shown == 5 { let left: u64 = 0; for q in p..u.parts.len() { if u.parts[q].len() > 1 { left += 1 } }; out.push_str("      and $left more\n"); break }
+                shown += 1
+                out.push_str("      ${padded("${u.parts[p].len()}", 3)}  ${named_members(u, u.parts[p].view_of())}, line ${u.members[u.parts[p][0]].line}\n")
+            }
+        }
+        if rows.len() > top { out.push_str("  and ${rows.len() - top} more\n") }
+    }
+    let lumps: Vec<u64> = []
+    for i in 0..s.units.len() { if s.units[i].parts[0].len() >= LUMP { lumps.push(i) } }
+    lumps.sort_by(|a: u64, b: u64| -> std.Ordering { let x = s.units[a].parts[0].len(); let y = s.units[b].parts[0].len(); if x != y { if x > y { .Less } else { .Greater } } else if a < b { .Less } else { .Greater } })
+    out.push_str("\nA guess: groups in ${lumps.len()} classes and files where $LUMP methods or more hang together, by the links inside each and those that leave it\n")
+    for r in 0..std.num.min(top, lumps.len()) {
+        let u: view bflog.cohesion.Unit = s.units[lumps[r]]
+        out.push_str("  ${unit_title(u)}, ${u.parts[0].len()} of ${u.members.len()} methods\n")
+        let groups = bflog.cohesion.groups(u)
+        for g in 0..std.num.min(groups.len(), 5) { if groups[g].members.len() < 3 { break }; out.push_str("      ${padded("${groups[g].members.len()}", 3)}  ${groups[g].inside} inside, ${groups[g].leaving} leave: ${named_members(u, groups[g].members.view_of())}\n") }
+    }
+    if lumps.len() > top { out.push_str("  and ${lumps.len() - top} more\n") }
+}
+
+fn list_members(mut out: std.bytes.Bytes, u: bflog.cohesion.Unit, ids: [u64]) {
+    out.push_byte('[')
+    for i in 0..ids.len { out.push_str("${if i > 0 { "," } else { "" }}{\"name\":"); quoted(mut out, u.members[ids[i]].name); out.push_str(",\"line\":${u.members[ids[i]].line}}") }
+    out.push_byte(']')
+}
+
+pub fn cohesion_json(mut out: std.bytes.Bytes, s: bflog.cohesion.Survey) {
+    out.push_str("{\"version\":\"bflog/1\",\"files\":${s.files},\"skipped\":[")
+    for i in 0..s.skipped.len() { if i > 0 { out.push_byte(',') }; quoted(mut out, s.skipped[i]) }
+    out.push_str("],\"units\":[")
+    for i in 0..s.units.len() {
+        let u: view bflog.cohesion.Unit = s.units[i]
+        out.push_str("${if i > 0 { "," } else { "" }}{\"path\":"); quoted(mut out, u.path)
+        out.push_str(",\"name\":"); quoted(mut out, u.name)
+        out.push_str(",\"line\":${u.line},\"kind\":\"${if u.name.len() == 0 { "file" } else if u.loose { "class itself" } else { "class" }}\",\"methods\":${u.members.len()},\"parts\":[")
+        for p in 0..u.parts.len() { if p > 0 { out.push_byte(',') }; list_members(mut out, u, u.parts[p].view_of()) }
+        out.push_byte(']')
+        if u.parts[0].len() >= LUMP {
+            out.push_str(",\"guessedGroups\":[")
+            let groups = bflog.cohesion.groups(u)
+            for g in 0..groups.len() { out.push_str("${if g > 0 { "," } else { "" }}{\"inside\":${groups[g].inside},\"leaving\":${groups[g].leaving},\"methods\":"); list_members(mut out, u, groups[g].members.view_of()); out.push_byte('}') }
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+}
+
+pub fn cohesion_news(mut out: std.bytes.Bytes, top: u64, s: bflog.cohesion.Survey, news: [bflog.cohesion.News]) {
+    cohesion_head(mut out, s)
+    out.push_str("\nNew parts of a large class or file that share no field and no call with the rest: ${news.len}\n")
+    for i in 0..std.num.min(top, news.len) { out.push_str("  ${news[i].path}:${news[i].line}  ${news[i].text}\n") }
+    if news.len > top { out.push_str("  and ${news.len - top} more\n") }
+}
+
+pub fn cohesion_news_json(mut out: std.bytes.Bytes, s: bflog.cohesion.Survey, news: [bflog.cohesion.News]) {
+    let alerts: Vec<Alert> = []
+    for x in news { alerts.push(Alert { rule: "class-cohesion", level: "note", text: x.text.clone(), path: x.path.clone(), line: x.line, other: "" }) }
+    sarif(mut out, alerts.view_of(), s.skipped.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let .Some(o) = parse(std.os.args()) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+        try { run(o)?; 0u8 } catch {
+            NotRead.Rules => { std.sys.Stdio.eprintln("bflog: could not read ${o.rules}"); 1u8 }
+            NotRead.List => { std.sys.Stdio.eprintln("bflog: could not read ${o.also}"); 1u8 }
+            bflog.deps.Unclear.Twice { folder } => { std.sys.Stdio.eprintln("bflog: ${o.rules} names $folder twice"); 1u8 }
+            bflog.since.Problem.Unrelated => { std.sys.Stdio.eprintln("bflog: HEAD and ${o.since} have no commit in common here. A shallow clone needs more history."); 1u8 }
+            git.Error.BadRevSpec | git.Error.RefNotFound | git.Error.AmbiguousPrefix => { std.sys.Stdio.eprintln("bflog: ${o.since} is not a commit in ${o.path}"); 1u8 }
+            git.Error.DeltaDepthExceeded => { std.sys.Stdio.eprintln("bflog: the history in ${o.path} is packed in longer chains than Blood's git package reads. Run git repack -ad there, or git repack -adf if that does not help."); 1u8 }
+            _ => { std.sys.Stdio.eprintln("bflog: could not read a Git checkout at ${o.path}"); 1u8 }
+        }
+    }
+}

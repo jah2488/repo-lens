@@ -1,0 +1,674 @@
+namespace bflog.tests
+
+fn lang(path: str) -> bflog.lex.Lang { bflog.lex.lang_of(path) ?? bflog.lex.Lang { tongue: bflog.lex.GO } }
+
+fn names(path: str, src: str) -> str {
+    let r = bflog.scan.scan(src, lang(path), 0, 8)
+    let out: Vec<str> = []
+    for f in r.funcs { out.push("${f.name}:${f.line}-${f.end_line}") }
+    std.text.join(out, " ")
+}
+
+fn repeats(path: str, src: str) -> u64 {
+    let r = bflog.scan.scan(src, lang(path), 0, 8)
+    bflog.flay.groups(move r.spans, 1).len()
+}
+
+test "finds functions in every block style" {
+    assert names("a.ts", "export function one(a: number) {\n  return a\n}\nconst two = async (x) => {\n  x()\n}\nclass C {\n  three(): string {\n    return 'x'\n  }\n}\n") == "one:1-3 two:4-6 three:8-10"
+    assert names("a.rb", "class A\n  def one\n    return if x\n    y = if z then 1 else 2 end\n  end\n  def two = 3\n  def three(a) = a\nend\n") == "one:2-5 two:6-6 three:7-7"
+    assert names("a.py", "class A:\n    def one(self):\n        if x:\n            y()\n\n    def two(self): return 1\n") == "one:2-4 two:6-6"
+    assert names("a.go", "func (r *T) One(a int) (int, error) {\n\treturn 1, nil\n}\n") == "One:1-3"
+    assert names("a.rs", "impl A {\n    fn one<'a, S>(x: &'a S) -> R\n    where\n        S: B,\n    {\n        x\n    }\n}\n") == "one:2-7"
+    assert names("A.java", "@RunWith(X.class)\npublic class A {\n  @Test public void one() throws E {\n    x();\n  }\n}\n") == "one:3-5"
+}
+
+test "strings, templates, regexes and heredocs hide their contents" {
+    assert names("a.ts", "function a() { return `x $${b({c: 1})} } function no() {` }\nfunction d() { return /[/}]\"/ }\n") == "a:1-1 d:2-2"
+    assert names("a.rb", "def a\n  x = <<~SQL\n    def no\n  SQL\n  /#{b(\"/\")}def/\nend\ndef c\nend\n") == "a:1-6 c:7-8"
+}
+
+test "nesting costs more than length" {
+    let flat = bflog.scan.scan("function a() {\n  if (x) y()\n  if (x) y()\n}\n", lang("a.ts"), 0, 8)
+    let deep = bflog.scan.scan("function a() {\n  if (x) {\n    if (x) {\n      y()\n      y()\n    }\n  }\n}\n", lang("a.ts"), 0, 8)
+    assert deep.funcs[0].score() > flat.funcs[0].score()
+}
+
+test "a copy with new names and values is still a copy" {
+    assert repeats("a.ts", "function a(x) {\n  const y = load(x, 1)\n  return y + 'one'\n}\nfunction b(q) {\n  const r = save(q, 2)\n  return r + 'two'\n}\n") == 1
+    assert repeats("a.ts", "function a(x) {\n  const y = load(x, 1)\n  return y + 'one'\n}\nfunction b(q) {\n  while (q) { q = save(q, 2) }\n}\n") == 0
+}
+
+/// Every group of copies as `lines lines ...`, groups separated by ` | `.
+fn copies(path: str, src: str) -> str {
+    let r = bflog.scan.scan(src, lang(path), 0, 8)
+    let out: Vec<str> = []
+    for g in bflog.flay.groups(move r.spans, 1) {
+        let lines: Vec<str> = []
+        for s in g.spans { lines.push("${s.line}-${s.end_line}") }
+        out.push(std.text.join(lines, " "))
+    }
+    std.text.join(out, " | ")
+}
+
+test "a repeated entry is one group, not one for each length of run" {
+    assert copies("a.ts", "const a = [\n  { b: 1, c: 2, d: 3 },\n  { b: 1, c: 2, d: 3 },\n  { b: 1, c: 2, d: 3 },\n  { b: 1, c: 2, d: 3 },\n  { b: 1, c: 2, d: 3 },\n]\n") == "2-2 3-3 4-4 5-5 6-6"
+}
+
+test "small repeated entries are reported at one length" {
+    assert copies("a.ts", "const a = [\n  { b: 1 },\n  { b: 1 },\n  { b: 1 },\n  { b: 1 },\n  { b: 1 },\n  { b: 1 },\n]\n") == "2-3 4-5 6-7"
+}
+
+test "a list of one shape is a copy only when it says the same" {
+    let fields = "  field :b, type: C\n  field :d, type: E\n  field :f, type: G\n"
+    assert copies("a.rb", "class A\n  o\n${fields}end\nclass H\n  field :i, type: J\n  field :k, type: L\n  field :m, type: N\n  o\nend\n") == ""
+    assert copies("a.rb", "class A\n  o\n${fields}end\nclass H\n${fields}  o\nend\n") == "3-5 8-10"
+    // Different shapes add up, so this run is a copy with other names.
+    assert copies("a.rb", "class A\n  o 1\n  b :c, d: E\n  f = g[1]\nend\nclass H\n  i :j, k: L\n  m = n[2]\n  o\nend\n") == "3-4 7-8"
+}
+
+test "copies are identical only when every listed one is" {
+    let r = bflog.scan.scan("a(1, b, c, d)\na(2, b, c, d)\na(2, b, c, d)\n", lang("a.ts"), 0, 8)
+    let g = bflog.flay.groups(move r.spans, 1)
+    assert g.len() == 1 && !g[0].exact
+}
+
+test "code inside a larger copy is not listed again" {
+    assert copies("a.ts", "function a() {\n  b(1, c, d, e)\n  while (f) g = h[1]\n}\nfunction i() {\n  b(1, c, d, e)\n  while (f) g = h[1]\n}\nfunction j() {\n  b(1, c, d, e)\n  return k\n}\n") == "1-4 5-8 | 2-2 10-10"
+}
+
+/// Every function as `name cyclomatic/cognitive`, in the order they open.
+fn complexity(path: str, src: str) -> str {
+    let r = bflog.scan.scan(src, lang(path), 0, 8)
+    let out: Vec<str> = []
+    for f in r.funcs { out.push("${f.name} ${f.cyclomatic}/${f.cognitive}") }
+    std.text.join(out, " ")
+}
+
+test "each decision adds a path, and nesting adds reading effort" {
+    assert complexity("a.ts", "function a(x) {\n  if (x) {\n    for (const y of x) {\n      if (y) z()\n    }\n  } else if (y) {\n    z()\n  } else {\n    z()\n  }\n}\n") == "a 5/8"
+    assert complexity("a.ts", "function a(x) {\n  switch (x) {\n    case 1: return 1\n    default: return x ? 2 : 3\n  }\n}\n") == "a 3/3"
+    assert complexity("a.ts", "function a(x) {\n  try { b() } catch (e) { if (e) throw e }\n  do { b() } while (x)\n}\n") == "a 4/4"
+}
+
+test "a body without braces nests too" {
+    assert complexity("a.ts", "function a(x) {\n  if (x)\n    for (const y of x) z(y)\n  if (x) return 1\n  return 2\n}\n") == "a 4/4"
+    assert complexity("a.ts", "function a(x) {\n  if (x) return x ? 1 : 2\n  else return x ? 3 : 4\n}\n") == "a 4/6"
+}
+
+test "an inner function keeps its own score" {
+    assert complexity("a.ts", "function a(xs) {\n  if (xs) {\n    xs.map(x => x ? 1 : 2)\n    xs.map((x) => {\n      if (x) b()\n    })\n  }\n}\n") == "a 2/1 map 2/1 map 2/1"
+    assert complexity("a.ts", "const a = (x) => (y) => x && y\nconst b = 1\n") == "a 1/0 (anonymous) 2/1"
+}
+
+test "defaults count for the function they belong to" {
+    assert complexity("a.ts", "function a() {\n  const b = (x = 1, { y = 2 } = {}) => x\n  const { c = 3 } = d\n}\n") == "a 2/0 b 4/0"
+}
+
+test "a function type is not a function" {
+    assert complexity("a.ts", "type A = (x: number) => void\ninterface B { c: (x: number) => void }\nfunction d(e: () => void, f: Array<() => void>) {}\nconst g: (x: number) => void = h\n") == "d 1/0"
+}
+
+test "complexity in languages without braces" {
+    assert complexity("a.rb", "def a(x)\n  return 1 if x\n  if x && y\n    b\n  elsif z\n    c unless d\n  else\n    e\n  end\nend\n") == "a 6/7"
+    assert complexity("a.py", "def a(x):\n    for y in x:\n        if y and z:\n            b()\n        elif c:\n            d()\n        else:\n            e()\n") == "a 5/6"
+}
+
+test "another language's keyword is an ordinary name" {
+    assert complexity("a.ts", "function a(until, when) {\n  return until(when) || unless\n}\n") == "a 2/0"
+    assert complexity("a.py", "def a(until, when):\n    return until(when)\n") == "a 1/0"
+}
+
+test "type parameters and braces in a type do not hide a function" {
+    assert complexity("a.ts", "function a<T, U = B<T>>({ x = 1 }: C<T>) {\n  return b<T>(x)\n}\n") == "a 2/0"
+    assert complexity("a.ts", "class A {\n  b<T>(c: () => T, d = 1): { e: T }[] {\n    return c()\n  }\n}\n") == "b 2/0"
+    assert names("a.ts", "const a = (\n  b: C\n): Array<{ d: string }> => {\n  return b\n}\n") == "a:1-5"
+}
+
+test "a component with type arguments ends where its tag ends" {
+    assert complexity("a.tsx", "const A = () => (\n  <B<C<D>> e={f}>\n    <G<D> h />\n    if\n  </B>\n)\nconst I = (j) => j || 1\n") == "A 1/0 I 2/0"
+}
+
+test "a chain directly inside JSX braces is free, as in SonarJS" {
+    assert complexity("a.tsx", "const A = () => <B c={d && e && f} g={h && (i || j)} k={{ l: m && n }} />\n") == "A 6/2"
+}
+
+test "an arrow function starts at its type parameters" {
+    assert names("a.ts", "const a = <\n  T,\n>(\n  b: T\n) => {\n  return b\n}\nclass C {\n  delete(d) {\n    return next(d)\n  }\n}\n") == "a:1-7 delete:9-11"
+}
+
+test "each condition of an else-if chain is read afresh" {
+    assert complexity("a.ts", "function a(b, c) {\n  if (b && c) d()\n  else if (b && e) d()\n  else if ((b && f) && g) d()\n}\n") == "a 8/6"
+}
+
+test "functions among the defaults leave the outer parameter list alone" {
+    assert complexity("a.ts", "const a = (\n  b = 1,\n  c = (d = 2) => d,\n  { e = { f: () => 3 } },\n): Record<string, { g: number }> => {\n  return b\n}\n") == "c 2/0 f 1/0 a 4/0"
+    assert names("a.ts", "const a = {\n  b: (\n    c\n  ): { d: e }[] =>\n    c.map((f) => f),\n}\nclass G {\n  h<T = unknown>(i: T) {\n    return i\n  }\n}\n") == "b:2-5 map:5-5 h:8-10"
+}
+
+test "an interface may be split over lines" {
+    assert names("a.ts", "interface A extends B<\n  C,\n  'd'\n> {\n  e?: (f: G) => void\n}\n") == ""
+}
+
+test "code without semicolons keeps its functions apart" {
+    assert names("a.ts", "type A = 'b' | 'c'\n\nexport function d(e: { f: g } | null, h: I): A {\n  return e\n}\nfunction j(k: L): k is M {\n  return k\n}\nfunction n(o: P): (q: R) => S {\n  return o\n}\n") == "d:3-5 j:6-8 n:9-11"
+}
+
+test "an object method is one function, whatever follows it" {
+    assert names("a.tsx", "const a = () => {\n  return <B c={d({\n    e() {\n      return 1\n    },\n  })} f={{ g: 1 }} h={{ i: 2 }} />\n}\n") == "a:1-7 e:3-5"
+}
+
+test "a keyword can be a key or a method name" {
+    assert complexity("a.ts", "function a(b) {\n  return c({ for: b, if: b, case: b })\n}\nconst d = {\n  default(e) {\n    return e || 1\n  },\n  async *[Symbol.iterator]() {\n    yield 1\n  },\n}\n") == "a 1/0 default 2/0 [Symbol.iterator] 1/0"
+}
+
+test "JSX text in quotes may span lines, and type parameters may have defaults" {
+    assert names("a.tsx", "const a = () => (\n  <B c=\"d\n  e if\" />\n)\nconst f = <G = string,>(h: I<G> | null): string => {\n  return h\n}\nconst j = () => 1\n") == "a:1-4 f:5-7 j:8-8"
+}
+
+test "a function type may hold another" {
+    assert names("a.ts", "export type A = (\n  b: () => C,\n  d: E\n) => Promise<F> | void;\nconst g: Record<string, { h: (i: J) => void }> = {};\n") == ""
+}
+
+test "a call is not a method because the next statement holds a function" {
+    assert names("a.ts", "test('a', () => {\n  b()\n})\n\ntest('c', () => {\n  b()\n})\nfunction d() {\n}\n") == "test 'a':1-3 test 'c':5-7 d:8-9"
+}
+
+test "each hole in a template string is its own expression" {
+    assert complexity("a.ts", "const a = (b) =>\n  `x$${\n    b ? 1 : 2\n  }y$${b ? 3 : 4}`\nconst c = d ? 1 : `$${d}`\n") == "a 3/2"
+}
+
+test "a ternary can choose between arrow functions" {
+    assert names("a.ts", "function a(b) {\n  return b\n    ? (c) => d(c)\n    : (e) =>\n        d({ e })\n}\n") == "a:1-6 (anonymous):3-3 (anonymous):4-5"
+}
+
+test "a decision in a default is read as part of the function" {
+    assert complexity("a.tsx", "const a = (b = c ? 1 : 2) => b\nconst d = (e) => ({ f: <G h={e} /> })\n") == "a 3/1 d 1/0"
+}
+
+test "a return type may hold commas and functions" {
+    assert names("a.ts", "class A {\n  b(c: D): Promise<E>;\n  b(c: D, f?: G): Promise<H<E, F> | I[]> {\n    return c\n  }\n}\nconst j = (\n  k: L\n): ((m: N) => Promise<void>) =>\n  o(k)\n") == "b:3-5 j:7-10"
+}
+
+test "a method in an object may have a comma in its return type" {
+    assert names("a.ts", "const a = {\n  async b(c: D, e?: F): Promise<Record<string, G[]>> {\n    return c\n  },\n  h(i): J<K, { l: M, n: O }> {\n    return i\n  },\n  p() {\n    return { q: 1, r: s }\n  },\n}\n") == "b:2-4 h:5-7 p:8-10"
+}
+
+test "a function may be passed to one that is named readonly" {
+    assert names("a.js", "const a = readonly (b => b + 1)\nc(d, readonly (e => e + 1))\n") == "readonly:1-1 readonly:2-2"
+    assert names("a.ts", "function a(b: Map<string, readonly (() => c)[]>, d: E | readonly (() => F)[]) {\n  return b\n}\n") == "a:1-3"
+}
+
+test "a function type may have type parameters or follow readonly" {
+    assert names("a.ts", "function a(b: <T>(c: string) => Promise<T[]>, d: readonly (() => E)[]): F {\n  return b as <T>(g: H) => T\n}\nconst i = readonly(() => j)\nconst k = { l: <T>(m: T) => m }\n") == "a:1-3 readonly:4-4 l:5-5"
+}
+
+test "type arguments and method names do not end an arrow function" {
+    assert complexity("a.ts", "const a = () =>\n  B<c, d>({ e: f && g })\nconst h = (i) =>\n  j.satisfies(i === '' ? 1 : 2, k)\n    ? 3\n    : 4\n") == "a 2/1 h 3/2"
+    assert complexity("a.tsx", "const a = () => <B c={d && `$${e || f}`} />\n") == "a 3/0"
+}
+
+test "the condition of a ternary in parentheses is a chain of its own" {
+    assert complexity("a.ts", "const a = (b) => b && (c && d ? 1 : 2)\nconst e = (f) => f && (g && h) && i\n") == "a 4/3 e 4/1"
+}
+
+test "Ruby: code inside a string counts, text does not" {
+    assert complexity("a.rb", "def a(b)\n  c \"if #{b ? \"x\" : \"y\"} or #{b if b} while\"\n  d %(if #{b && 1} \"#{b}\" (x))\n  e /if #{b || 1}/\nend\n") == "a 5/4"
+}
+
+test "Ruby: a regex or % literal can be the first argument" {
+    assert complexity("a.rb", "def a\n  b %r{if-while}, c\n  b /not if/, c\n  d = e / 2 / f\n  g = /\n    if | while\n  /x\nend\n") == "a 1/0"
+}
+
+test "Ruby: braces at the start of a line hold a hash" {
+    assert complexity("a.rb", "def a\n  b = c?\n  {\n    d: b ? 1 : 2\n  }\nend\n") == "a 2/1"
+}
+
+test "Ruby: every kind of method name" {
+    assert complexity("a.rb", "def a=(b)\n  c if b\nend\ndef [](b) = b || 1\ndef *(b)\n  b\nend\ndef %(b)\n  b\nend\ndef self.d\n  send :`, function, fn: 1\n  send :/\nend\n") == "a= 2/1 [] 2/1 * 1/0 % 1/0 d 1/0"
+}
+
+test "Ruby: pattern matching, lambdas and safe navigation" {
+    assert complexity("a.rb", "def a(b)\n  case b\n  in Integer then 1\n  in [c] if c\n    2\n  else 3\n  end\n  b&.c\nend\nscope :d, -> { e || 1 }\nscope :f, -> do e end\n") == "a 5/3 scope :d 2/1 scope :f 1/0"
+}
+
+test "Ruby: characters, globals and operator symbols are values" {
+    assert complexity("a.rb", "def a(b)\n  c(?/, ?\\n) if b.d?(?/)\n  e = b ? :>= : :<\n  f $` + \"x\" + $'\n  g(:%, 1)\n  h \"#{%{(i || j)}}\"\nend\ndef k\nend\n") == "a 3/2 k 1/0"
+}
+
+test "Ruby: code inside a heredoc counts, text does not" {
+    assert complexity("a.rb", "def a(b)\n  c(<<~X, <<~'Y')\n    if while #{b ? 1 : 2} unless\n    #{b} or\n  X\n    #{b ? 1 : 2}\n  Y\n  d if b\nend\n") == "a 3/2"
+}
+
+test "Ruby: a file may end in the code of a heredoc" {
+    for end in ["#{", "#{b", "#", "\\"] { assert names("a.rb", "def a\nend\ndef c\n  <<~X\n    $end").starts_with("a:1-2 c:3-") }
+}
+
+test "Ruby: a heredoc may have quotes or a plain word, and =begin hides text up to =end" {
+    assert names("a.rb", "def a\n  b <<X\nif c\nX\n  d = <<'E f'\nif c\nE f\n  g = <<x\nif c\nx\nend\ndef h\nend\n") == "a:1-11 h:12-13"
+    assert names("a.rb", "def a\n  b <<C\n  d << \"e\"\nend\ndef h\nend\n") == "a:1-4 h:5-6"
+    assert names("a.rb", "class A\n  def b\n=begin\nif c\n=end\n  end\n  def d\n  end\nend\n") == "b:2-6 d:7-8"
+    assert names("a.rb", "class << self\n  def a\n  end\nend\n") == "a:2-3"
+    assert names("a.rb", "=begin\ndef a\n=end\ndef b\nend\n") == "b:4-5"
+}
+
+test "Ruby: a method on one line ends before what follows it there" {
+    assert names("a.rb", "class A; def b = 1; end\ndef c\nend\n") == "b:1-1 c:2-3"
+    assert names("a.rb", "def c = 1; def d = 2\ndef e\nend\n") == "c:1-1 d:1-1 e:2-3"
+    assert names("a.rb", "def a(b) = b.c { |d| d }\ndef e = if f then g end\ndef h\nend\n") == "a:1-1 e:2-2 h:3-4"
+    assert names("a.rb", "def a(b)\n  b::class\nend\ndef c\nend\n") == "a:1-3 c:4-5"
+}
+
+test "Ruby: a loop without `do` leaves the next one to its block" {
+    assert complexity("a.rb", "def a\n  while b\n    c.each do |d|\n      e if d\n    end\n  end\nend\ndef f\nend\n") == "a 3/4 f 1/0"
+}
+
+test "Ruby: the else of a rescue is not a second branch" {
+    assert complexity("a.rb", "def a\n  b\nrescue C\n  d\nelse\n  e\nend\n") == "a 2/1"
+}
+
+test "separate conditions in one expression count apart" {
+    assert complexity("a.rb", "def a\n  (b || 0) + (c || 0)\nend\ndef d\n  e || (f || g).h\nend\ndef i\n  (j && k) && l > m\nend\n") == "a 3/2 d 3/2 i 3/1"
+}
+
+test "Ruby: an if on the line after else is nested" {
+    assert complexity("a.rb", "def a\n  if b\n    c\n  else\n    if d\n      e\n    end\n  end\nend\n") == "a 3/4"
+}
+
+test "Ruby: a condition is not inside its own branch" {
+    assert complexity("a.rb", "def a\n  if b(c ? 1 : 2)\n    d\n  elsif e ? 1 : 2\n    k\n  end\n  while f { |g| g if h } do\n    i if j\n  end\nend\n") == "a 8/9"
+}
+
+test "Ruby: a trailing condition nests what it guards" {
+    assert complexity("a.rb", "def a\n  b.each do |c|\n    d if c\n  end if e\n  begin\n    f ? 1 : 2\n  end until g\n  h = i ? 1 : 2 unless j\nend\n") == "a 7/10"
+}
+
+test "Ruby: a rescue nests its body, an ensure does not" {
+    assert complexity("a.rb", "def a\n  b\nrescue C\n  d if e\nensure\n  f if g\nend\n") == "a 4/4"
+}
+
+test "Ruby: lambda blocks and shell strings" {
+    assert complexity("a.rb", "def a\n  %x{if #{b}}\n  b = lambda { |c|\n    d if c\n  }\nend\n") == "a 2/2"
+}
+
+test "Ruby: a regex can start a line and a symbol can be quoted" {
+    assert complexity("a.rb", "def a\n  b = c ? :'if d' : :\"e#{f || 1}\"\n  /if #{g if h}/\nend\n") == "a 4/3"
+}
+
+test "Ruby: a line can start with a hash or a lambda" {
+    assert complexity("a.rb", "def a\n  if b\n    { c: d ? 1 : 2 }\n  else\n    -> { e if f }\n  end\n  g h ? 1 : 2 do\n    i if j\n  end\nend\n") == "a 6/10"
+}
+
+test "Ruby: a lambda starts on its own line" {
+    let r = bflog.scan.scan("b :c,\n  if: -> { d },\n  e: lambda { f }\n", lang("a.rb"), 0, 8)
+    assert r.funcs.len() == 2
+    assert r.funcs[0].line == 2
+    assert r.funcs[1].line == 3
+}
+
+test "Python: names that are keywords elsewhere" {
+    assert complexity("a.py", "def a(case, namespace):\n    if namespace == case:\n        match = b or 1.\n    return loop(match)\n\ndef c(self):\n    next(super())\n") == "a 3/2 c 1/0"
+}
+
+test "Python: only if, for, while and except nest" {
+    assert complexity("a.py", "def a():\n    with b as c:\n        if c:\n            d\n    try:\n        e\n    except F:\n        g\n    else:\n        if h:\n            i\n    finally:\n        j\n    for k in l:\n        m\n    else:\n        n\n") == "a 5/5"
+}
+
+test "Python: a body on the line of its if, and an if inside an expression" {
+    assert complexity("a.py", "def a(b):\n    if b: c = d if e else f\n    return [g for g in b if g]\n") == "a 5/5"
+}
+
+test "Python: match" {
+    assert complexity("a.py", "def a(b):\n    match b:\n        case 1 if c:\n            d\n        case _:\n            e\n    match = case = 1\n") == "a 3/3"
+}
+
+test "Python: code inside an f-string counts, text does not" {
+    assert complexity("a.py", "def a(b):\n    return f\"{b or 1} if {'x' if b else 'y'!r:>{w}} {{or}}\" + f\"\"\"\n{b and 1}\n\"\"\"\n\ndef c():\n    pass\n") == "a 4/3 c 1/0"
+}
+
+test "C: names that are keywords elsewhere" {
+    assert complexity("a.c", "static int a(struct b *loop, int new)\n{\n\tloop->match = new ? 1 : 2;\n\tif (loop->class || try)\n\t\treturn 1;\n\treturn 0;\n}\n") == "a 4/3"
+}
+
+test "C: a for_each macro is a loop" {
+    assert complexity("a.c", "static int a(void)\n{\n\tlist_for_each_entry(b, c, d) {\n\t\tif (b)\n\t\t\te();\n\t}\n\tfor_each_cpu(f)\n\t\tif (f)\n\t\t\tg();\n\tidr_for_each(h, i, j);\n\tscoped_guard(k) {\n\t\tif (l)\n\t\t\tm();\n\t}\n\treturn 0;\n}\n") == "a 6/7"
+}
+
+test "Python: negations, continued lines and conditional expressions split a chain of conditions" {
+    assert complexity("a.py", "def a():\n    return (not (b and c) and d, b or \\\n        (c or d), e and f if g and h else i and j)\n") == "a 9/7"
+}
+
+test "C: a ?: b is a condition, the address of a label is not" {
+    assert complexity("a.c", "static int a(int b)\n{\n\tstatic void *t[] = { &&c, [1] = &&d };\n\tint e = b ?: 1 ?: 2;\n\tif (b && (e))\n\t\treturn 1;\n\treturn 0;\n}\n") == "a 5/3"
+}
+
+test "C: every ? is a condition, however it is spaced" {
+    assert complexity("a.c", "int a(int b)\n{\n\tint c = b?\"\":\"  \", d = b ? : 1;\n\treturn b - 1? (c): d;\n}\n") == "a 4/3"
+}
+
+test "C: pointers to pointers, counters in conditions and comments after a directive" {
+    assert names("a.c", "static struct b **a(int c)\n{\n\treturn 0;\n}\n#endif /* C &&\n\t D( */\n\nstatic int __init d(void)\n{\n}\n") == "a:1-4 d:8-10"
+    assert complexity("a.c", "int a(int b)\n{\n\twhile (b-- && c)\n\t\td();\n\treturn b++ && c;\n}\n") == "a 4/3"
+}
+
+test "a function that ends in a string of several lines ends where the string does" {
+    assert names("a.py", "def a():\n    \"\"\"One\n\n    two\n    \"\"\"\n\ndef b():\n    return f\"\"\"{c}\n    \"\"\"\n") == "a:1-5 b:7-9"
+    assert names("a.ts", "const a = () => `\n  b\n`\n") == "a:1-3"
+}
+
+test "Go: a statement in front of a condition is part of the header" {
+    assert complexity("a.go", "func a(b int) int {\n\tif c := d(b); c > 0 {\n\t\tfor i := 0; i < b; i++ {\n\t\t\tif i > c {\n\t\t\t\treturn i\n\t\t\t}\n\t\t}\n\t} else if e := d(c); e > 0 {\n\t\tswitch f := b; f {\n\t\tcase 1:\n\t\t\tif f > 0 {\n\t\t\t\treturn f\n\t\t\t}\n\t\tdefault:\n\t\t}\n\t}\n\treturn 0\n}\n") == "a 7/12"
+}
+
+test "Go: labels, cases and lines of a group each start a statement" {
+    assert complexity("a.go", "func a(b int) {\nc:\n\tfor i := 0; i < b; i++ {\n\t\tif i > 0 {\n\t\t\tcontinue c\n\t\t}\n\t}\n\tswitch b {\n\tcase 1:\n\t\tif d := e(); d {\n\t\t\tif d {\n\t\t\t}\n\t\t}\n\t}\n}\n") == "a 6/9"
+    assert names("a.go", "var (\n\ta func(int) int\n\tb = func(\n\t\tc int,\n\t) int {\n\t\treturn c\n\t}\n)\n") == "b:3-7"
+    assert names("a.go", "func a() {\n\tfor b, c := range map[string]d{\n\t\t\"e\": func() {\n\t\t},\n\t\t\"f\": func() {\n\t\t},\n\t} {\n\t}\n}\n") == "a:1-9 (anonymous):3-4 (anonymous):5-6"
+}
+
+test "Go: conditions without parentheses are read one by one" {
+    assert complexity("a.go", "func a(b, c bool) {\n\tif b && c {\n\t} else if c && (b && d || b && e) {\n\t}\n\t{\n\t\tif b {\n\t\t}\n\t}\n}\n") == "a 9/7"
+}
+
+test "Go: a comma separates conditions, not the parts of a header" {
+    assert complexity("a.go", "func a(b, c bool) (bool, bool) {\n\tswitch {\n\tcase b && c, c && d:\n\t}\n\t{\n\t\tfor i, n := 0, 1; i < n; i++ {\n\t\t\tif b {\n\t\t\t}\n\t\t}\n\t}\n\treturn b && c, c && b\n}\n") == "a 8/8"
+}
+
+test "Go: functions in headers, after an index and in lists of functions" {
+    assert complexity("a.go", "func a() {\n\tif b := func() bool {\n\t\treturn c && d\n\t}(); !b {\n\t}\n}\n") == "a 2/1 (anonymous) 2/1"
+    assert names("a.go", "var a B[int]\n\nfunc c() {\n\td := map[string]func(int) func(){\n\t\t\"e\": func(f int) func() {\n\t\t\treturn nil\n\t\t},\n\t}\n}\n") == "c:3-9 (anonymous):5-7"
+}
+
+test "Go: braces of a type do not open a function, and raw strings have no escapes" {
+    assert names("a.go", "func (q *Q) a() <-chan struct{} {\n\treturn nil\n}\nfunc b(c interface{ d() }) (e map[string]interface{}, f error) {\n\tg := `\\`\n\treturn\n}\nvar h = map[string]func() int{\n\t`\\`: func() int {\n\t\treturn 1\n\t},\n}\n") == "a:1-3 b:4-7 (anonymous):9-11"
+    assert complexity("a.go", "func a(b bool) int {\n\tc := []struct{ d bool }{{b && e}}\n\treturn 0\n}\n") == "a 2/1"
+}
+
+test "Rust: every arm of a match is a path, its body one level deeper" {
+    assert complexity("a.rs", "fn a(b: u8) -> u8 {\n    match b {\n        1 | 2 => 1,\n        c if c > 3 => {\n            if d { return 2 }\n            3\n        }\n        4 => if e && f { 1 } else { 2 },\n        _ => 0,\n    }\n}\n") == "a 8/9"
+}
+
+test "Rust: a closure is part of its function, one level deeper" {
+    assert complexity("a.rs", "fn a(b: B) {\n    b.map(|c| if c { 1 } else { 2 }).each(|d| {\n        if d {}\n    });\n    let Some(e) = b else { return };\n    if let Some(f) = b && f {}\n    loop {}\n}\n") == "a 7/9"
+}
+
+test "Rust: strings over several lines and raw strings hide their contents" {
+    assert names("a.rs", "fn a() {\n    b(\"c \\\n    if {\n    \", r\"\\\", br#\"{ \"fn d() {\" \"#);\n}\nfn e() {}\n") == "a:1-5 e:6-6"
+}
+
+test "Rust: closures behind a reference or with a return type, and blocks of their own" {
+    assert complexity("a.rs", "fn a() {\n    b(&mut |c, d| if c { 1 } else { 2 }, &mut || e?.f && g);\n    if h {}\n    {\n        if h {}\n    }\n    let i = move |j: K<L>| -> M<N, O> {\n        if j {}\n    };\n}\n") == "a 6/8"
+}
+
+test "Rust: commas in a signature, impl blocks and nested modules" {
+    assert names("a.rs", "mod a {\n    fn b<T: C, const D: usize>(e: &'_ F<T, D>) -> G<u8, 4> {\n        h()\n    }\n}\nconst _: () = {\n    fn i<J, K>() -> L<J, K> {}\n};\n") == "b:2-4 i:7-7"
+    assert complexity("a.rs", "fn a() {\n    impl<B: ?Sized> C for D<B> {\n        const E: F = match G { H => 1, I => 2 };\n    }\n}\n") == "a 1/0"
+}
+
+test "Rust: a match inside a condition, and a default behind an attribute" {
+    assert complexity("a.rs", "fn a() {\n    if b\n        && match c {\n            D => true,\n            _ => false,\n        }\n    {\n        if e {}\n    }\n    match f {\n        #[cfg(g)]\n        _ => h,\n    }\n}\n") == "a 5/6"
+}
+
+test "Rust: quoted characters are not lifetimes" {
+    assert complexity("a.rs", "fn a() {\n    if b == '\\0' {\n        c(if d.e(|f| '0' <= f && f <= '7') { 1 } else { 2 });\n    } else if b == '\\'' {\n    }\n}\n") == "a 5/6"
+}
+
+test "Swift: initializers, computed properties and accessors are functions" {
+    assert names("a.swift", "struct A: View {\n    init?(b: Int = 1) {\n        self.init(c: 1)\n    }\n    deinit {}\n    class var c: Int { 1 }\n    var d: Int {\n        get { 1 }\n        set {\n        }\n    }\n    var e = 1 {\n        didSet { f() }\n    }\n    subscript(g: Int) -> Int {\n        h\n    }\n}\nactor I {\n    func j() {}\n}\n") == "init:2-4 deinit:5-5 c:6-6 get:8-8 set:9-10 didSet:13-13 subscript:15-17 j:20-20"
+}
+
+test "Swift: conditions" {
+    assert complexity("a.swift", "func a() {\n    guard let b = c, d else { return }\n    if case .e = b {}\n    for case let f in g where f {}\n    repeat {\n        if b {}\n    } while c\n    do {\n        if try h() {}\n    } catch {\n    }\n    #if DEBUG\n    #elseif i\n    #endif\n}\n") == "a 9/9"
+    assert complexity("a.swift", "func a(b: B) {\n    switch b {\n    case .c, .d: e()\n    case let .f(g) where g: h?.i()\n    default: break\n    }\n}\nenum J { case k, l }\n") == "a 5/3"
+    assert complexity("a.swift", "func a() {\n    b.map { $$0 ? 1 : 2 }\n    c(d: { if e {} }, f: g)\n    let h = {\n        if e {}\n    }\n}\n") == "a 4/6"
+}
+
+test "Swift: argument labels, optional types and macros are not conditions" {
+    assert complexity("a.swift", "func a(for b: C?, if d: E = .f) async {\n    let g = try? await b.h(for: b, while: d)\n    #expect(g as? String == \"i\" && d)\n    j { k -> L?? in k as? M }\n}\n") == "a 2/1"
+}
+
+test "Swift: a call to set is not an accessor, a default closure is a function" {
+    assert names("a.swift", "extension A {\n    func b(_ c: D) {\n        set(c, forKey: e)\n    }\n    var f: G {\n        get(h)\n    }\n    func i(\n        j: () -> Void = { k() }\n    ) {\n        l()\n    }\n}\n") == "b:2-4 f:5-7 j:9-9 i:8-12"
+}
+
+test "Swift: conditions and signatures over several lines" {
+    assert complexity("a.swift", "func a() {\n    for (b, c) in d where b {\n        e = c ? 1 : 2\n    }\n    for f in g\n    where f {}\n    guard case .h = i,\n      case .j = k\n    else { return }\n    l.map(\\.?.m)\n}\n") == "a 7/7"
+    assert names("a.swift", "struct A {\n    func b<C>(d: C)\n    async throws -> E\n    where C: F {\n    }\n    func g()\n        throws\n    {\n    }\n}\n") == "b:2-5 g:6-9"
+}
+
+test "Swift: commas in what an extension conforms to" {
+    assert names("a.swift", "extension A\nwhere\n  Self: B, C: D\n{\n    static var e: F {\n        g\n    }\n}\nclass H: I, J {\n    func k() {}\n}\n") == "e:5-7 k:10-10"
+}
+
+test "Swift: code in strings counts, their quotes do not end them" {
+    assert complexity("a.swift", "func a() {\n    b(\"c \\(d ? \"{\" : e[\"}\"]) f\")\n    g(#\"\\(\"#, \"\"\"\n    \\(h && i) \"if\" {\n    \"\"\")\n}\n") == "a 3/2"
+}
+
+test "methods with private, quoted or numeric names" {
+    assert complexity("a.ts", "class A {\n  #b() { return this.#c ? 1 : 2 }\n  static async #d(e: F): Promise<G> { if (e) h() }\n  get #i() { return 1 }\n}\n") == "#b 2/1 #d 2/1 #i 1/0"
+    assert complexity("a.js", "module.exports = {\n  create(a) {\n    return {\n      'Program:exit'(b) { if (b) a(b) },\n      42() { c() },\n    }\n  }\n}\n") == "create 1/0 'Program:exit' 2/1 42 1/0"
+}
+
+test "a conditional return type is not a ternary" {
+    assert complexity("a.ts", "function a<T>(b: T): T extends string ? 1 : 0 { return (b ? 1 : 0) as any }\nclass C {\n  d(e: F): F extends G ? H : I { if (e) j() }\n}\n") == "a 2/1 d 2/1"
+}
+
+test "a ternary without spaces" {
+    assert complexity("A.java", "class A {\n  int b(List<?> c, Map<String, ?> d) { return c==null?0:c.isEmpty()?1:c.size(); }\n}\n") == "b 3/3"
+    assert complexity("a.ts", "function a(b?: C, d?) { return b?1:(d)?(e):f }\ninterface G { h?(i: J): K; l?: M }\n") == "a 3/3"
+    assert complexity("A.cs", "class A {\n  int? B(int? c, D? d) { var e = d?[0]; return c==null?0:1; }\n}\n") == "B 2/1"
+}
+
+test "C: a brace opened in both branches of an #ifdef ends with the function" {
+    assert complexity("a.c", "int a(int b)\n{\n#ifdef C\n\tif (b) {\n#else\n\tif (!b) {\n#endif\n\t\td();\n\t}\n}\nint e(void)\n{\n\treturn 1;\n}\n") == "a 3/3 e 1/0"
+    assert complexity("a.c", "int a(int b)\n{\n\tstatic const struct c d[] = {\n\t\t{ 1 },\n};\n\tif (b)\n\t\te();\n}\n") == "a 2/1"
+}
+
+test "Windows line endings" {
+    assert names("a.c", "#define A(b) \\\r\n  if (b) { \\\r\n  }\r\nint c(int d) {\r\n}\r\n") == "c:4-5"
+    assert names("a.rb", "def a\r\n  b(<<~C)\r\n    d\r\n  C\r\nend\r\ndef e\r\nend\r\n") == "a:1-5 e:6-7"
+}
+
+test "text that only looks like code" {
+    assert names("a.rs", "/* a /* b */ if { */\nfn c() {}\n") == "c:2-2"
+    assert names("a.rb", "def a\nend\n__END__\ndef b\nend\n") == "a:1-2"
+    assert complexity("a.ts", "function a(b: { default: number; case: number; if: boolean; for?: string }) {\n  if (b) c()\n}\n") == "a 2/1"
+}
+
+test "two copies never share code" {
+    let row = "const a = b(c, d, e) + f(g, h) * 2\n"
+    let r = bflog.scan.scan("while (i) { i-- }\n${row}${row}${row}${row}${row}${row}while (i) { i-- }\n${row}${row}${row}export default 1\n", lang("a.ts"), 0, 50)
+    for g in bflog.flay.groups(move r.spans, 1) {
+        for k in 1..g.spans.len() { assert g.spans[k - 1].end_line < g.spans[k].line }
+    }
+}
+
+test "two whole lists of small entries are one identical pair" {
+    let r = bflog.scan.scan("a([\n  { b: 1 },\n  { b: 1 },\n  { b: 1 },\n  { b: 1 },\n  { b: 1 },\n])\nif (c) d()\ne = [\n  { b: 1 },\n  { b: 1 },\n  { b: 1 },\n  { b: 1 },\n  { b: 1 },\n]\n", lang("a.ts"), 0, 8)
+    let g = bflog.flay.groups(move r.spans, 1)
+    assert g.len() == 1 && g[0].exact && g[0].spans[0].line == 2 && g[0].spans[0].end_line == 6 && g[0].spans[1].line == 10
+}
+
+test "methods that share a line" {
+    assert names("a.ts", "class P { q(r: S) { return 1 } get t() { return 2 } }\n") == "q:1-1 t:1-1"
+    assert names("A.java", "class A { int b() { return 1; } int c() { return 2; } }\n") == "b:1-1 c:1-1"
+    // A lambda is not a method: the block after it belongs to the statement from its start.
+    assert names("a.rb", "class A\n  b :c, if: -> { d },\n    e: 1 do\n    f\n  end\nend\n") == "if:2-2 b :c:2-5"
+}
+
+test "words between JSX tags are not code" {
+    assert complexity("a.tsx", "function A({ b }) {\n  return (\n    <p title=\"if\">\n      Look for it, don't stop if {b ? <i>for {b} you</i> : 'if'} & while? it's {' '}\n      <br />\n      if\n    </p>\n  )\n}\nfunction C() {\n  if (d < e) return 1\n}\n") == "A 2/1 C 2/1"
+    assert complexity("a.tsx", "const a = <T,>(b: T) => (b ? <C d={<E />} f={(g) => g && 1}>if</C> : null)\n") == "a 2/1 (anonymous) 2/1"
+}
+
+fn sizes(path: str, src: str) -> str {
+    let r = bflog.scan.scan(src, lang(path), 0, 8)
+    let out: Vec<str> = []
+    for f in r.funcs { out.push("${f.name}@${f.column} ${f.tokens}/${f.code_lines}") }
+    std.text.join(out, " ")
+}
+
+fn parameters(path: str, src: str) -> str {
+    let r = bflog.scan.scan(src, lang(path), 0, 8)
+    let out: Vec<str> = []
+    for f in r.funcs { out.push("${f.name} ${f.parameters}") }
+    std.text.join(out, " ")
+}
+
+test "a function's tokens and lines of code leave out comments and blank lines" {
+    assert sizes("a.ts", "function a(b) {\n  // c\n\n  return b\n}\n") == "a@1 9/3"
+    assert sizes("a.rb", "def a(b)\n  # c\n  b\nend\n") == "a@1 7/3"
+    assert sizes("a.py", "def a(b):\n    # c\n\n    return b\n\nd = 1\n") == "a@1 8/2"
+}
+
+test "the column tells functions on one line apart, in characters" {
+    assert sizes("a.ts", "f('é', a => a, b => b)\n") == "f 'é'@8 3/1 f 'é'@16 3/1"
+}
+
+test "JavaScript parameters" {
+    assert parameters("a.ts", "function a() {}\nfunction b(c: Map<string, number>, { d, e }: F = {}, ...g: H[]) {}\nconst i = j => j\nconst k = async <T,>(l: (m: T, n: T) => void, o = [1, 2],) => { l() }\nclass P { q(r: S) { return 1 } get t() { return 2 } }\n") == "a 0 b 3 i 1 k 2 q 1 t 0"
+}
+
+test "Ruby parameters" {
+    assert parameters("a.rb", "def a; end\ndef b(c, d = [1, 2], *e, f:, **g, &h)\nend\ndef i j, k\n  l\nend\ndef m = 1\nN = ->(o, p) { q }\nR = lambda { |s, (t, u)| v }\nW = proc { x }\n") == "a 0 b 6 i 2 m 0 N 2 R 2 W 0"
+    assert parameters("a.rb", "def a\n  (b || c).d\nend\ndef []=(e, f)\nend\ndef self.g=(h)\nend\n") == "a 0 []= 2 g= 1"
+}
+
+test "Python, Go and Rust parameters" {
+    assert parameters("a.py", "def a(self, b: dict[str, int] = {1: 2, 3: 4}, /, *, c, **d): pass\ndef e(): pass\n") == "a 4 e 0"
+    assert parameters("a.go", "func (r *T) A(b, c int, d func(e, f int) g) (h int, i error) {\n}\nfunc J[K any, L any](m K) {\n}\nvar n = func(int, string) map[string]o {\n\treturn nil\n}\n") == "A 3 J 1 n 2"
+    assert parameters("a.rs", "impl A {\n    fn b<C: Fn(u8, u8) -> u8>(&self, c: HashMap<D, E>, f: C) -> (G, H) { i }\n}\nfn j() {}\n") == "b 3 j 0"
+}
+
+test "Swift and C parameters" {
+    assert parameters("a.swift", "struct A {\n  func b<C: D>(_ e: [String: Int], f: (Int, Int) -> Void = { _, _ in }) { g() }\n  init() { h() }\n  var i: (Int, Int) { return (1, 2) }\n  subscript(j: Int) -> Int { return j }\n}\n") == "f 2 b 2 init 0 i 0 subscript 1"
+    assert parameters("a.c", "int a(void)\n{\n}\nint b(char *c, int (*d)(int, int), ...)\n{\n}\nint e()\n{\n}\n") == "a 0 b 2 e 0"
+}
+
+test "the JSON names the files that were not scored" {
+    let seen = bflog.sort_files([("a.go", .Some("package a\n\nfunc b(c int) {}\n")), ("d.min.js", .Some("e()\n")), ("f.rb", .None), ("g.md", .Some("h\n"))])
+    let out = std.bytes.Bytes.new()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { bflog.json(mut out, bflog.measure(move seen, "flog", 60)) }
+    assert out.to_str()? == "{\"version\":\"bflog/1\",\"files\":1,\"tokens\":10,\"skipped\":[\"d.min.js\",\"f.rb\"],\"functions\":[{\"path\":\"a.go\",\"name\":\"b\",\"line\":3,\"column\":1,\"endLine\":3,\"cyclomatic\":1,\"cognitive\":0,\"tokens\":8,\"codeLines\":1,\"parameters\":1,\"score\":0.0,\"assignments\":0.0,\"branches\":0.0,\"calls\":0.0}],\"duplicates\":[]}\n"
+}
+
+test "a file that is cut off is still read" {
+    assert complexity("a.rb", "elsif a\n  1\nend\ndef b\n  1 if c\nend\n") == "b 2/1"
+    assert names("a.swift", "func a() {\n  b(\"c \\(") == "a:1-2"
+    assert names("a.swift", "func a() {\n  b(\"c \\(d") == "a:1-2"
+}
+
+test "a string that never closes is still read" {
+    assert names("a.swift", "func a() {\n  b(\"c \\(d) e\n}\nfunc f() {\n}\n") == "a:1-3 f:4-5"
+    assert names("a.py", "def a():\n    return f\"{b!") == "a:1-2"
+    assert names("a.py", "def a():\n    return f\"\"\"b {") == "a:1-2"
+}
+
+test "a group of tests is no function" {
+    let tests = "  it 'a', b: 1 do\n    c\n  end\n  it 'd' do\n    e\n  end\nend\n"
+    for head in ["RSpec.describe User do", "RSpec.describe 'User' do", "describe User, type: :model do", "describe 'User' do", "RSpec.shared_examples 'a user' do", "shared_context 'a user' do"] {
+        assert names("a_spec.rb", "$head\n$tests") == "it 'a':2-4 it 'd':5-7"
+    }
+}
+
+test "a block is named by the call it goes to, a lambda by its own key" {
+    assert names("a.rb", "a b: 1, c: -> { d } do\n  e\nend\nf = g h: 1 do\n  i\nend\n") == "c:1-1 a b:1-3 f:4-6"
+}
+
+test "the command line takes one report and one path" {
+    assert bflog.parse(["flog", "a"]) is .Some(_) && bflog.parse(["a", "flog"]) is .Some(_) && bflog.parse([]) is .Some(_)
+    assert bflog.parse(["flog", "calls"]) is .None && bflog.parse(["a", "b"]) is .None
+    // A folder with the name of a report.
+    assert bflog.parse(["flog", "./calls"]) is .Some(_)
+}
+
+test "files that Git does not track can be named in a list" {
+    assert (bflog.parse(["unused", "--also", "list", "a"]) ?? bflog.Options {}).also == "list"
+    assert bflog.parse(["--also"]) is .None && bflog.parse(["--also", ""]) is .None
+    // As `git ls-files -z` prints them. A path that leads out of the folder is not one of its files.
+    assert std.text.join(bflog.listed("a b.rb\0c/d.ts\0"), "|") == "a b.rb|c/d.ts"
+    assert bflog.listed("/etc/a.rb\0../b.rb\0c/../../d.rb\0\0").len() == 0
+    assert bflog.listed("..a.rb\0b/c..rb\0").len() == 2
+}
+
+/// Every group in these files as `file:lines file:lines ...`, groups separated by ` | `.
+fn repeated(move files: Vec<(str, str)>, mass: u64) -> str needs { std.tasks.Tasks } {
+    let read: Vec<(str, Option<str>)> = []
+    for (path, text) in move files { read.push((move path, .Some(move text))) }
+    let r = bflog.measure(bflog.sort_files(move read), "flay", mass)
+    let out: Vec<str> = []
+    for g in r.found {
+        let places: Vec<str> = [if g.exact { "same" } else { "like" }]
+        for s in g.spans { places.push("${r.files.scored[s.file].path}:${s.line}-${s.end_line}") }
+        out.push(std.text.join(places, " "))
+    }
+    std.text.join(out, " | ")
+}
+
+test "a copy may start and end in the middle of a statement" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let same = "  b: 1,\n  c: d(2),\n  e: f.g,\n  h: 'i',\n"
+        assert repeated([("a.ts", "const a = {\n  x: 0,\n${same}}\n"), ("b.ts", "k(m, {\n${same}  y: z(),\n  w: 5,\n})\n")], 16) == "same a.ts:3-6 b.ts:2-5"
+        // The rest of a chain, and siblings in markup.
+        assert repeated([("a.ts", "a\n  .b(1)\n  .c(d)\n  .e(2, f)\n  .g()\n"), ("b.ts", "h(i)\n  .b(1)\n  .c(d)\n  .e(2, f)\n  .g()\n")], 16) == "same a.ts:2-5 b.ts:2-5"
+        assert repeated([("a.tsx", "const a = <A>\n  <B c={d} />\n  <E f={g} />\n  <H i={j} />\n</A>\n"), ("b.tsx", "const k = <K>\n  <L />\n  <B c={d} />\n  <E f={g} />\n  <H i={j} />\n</K>\n")], 16) == "same a.tsx:2-4 b.tsx:3-5"
+    }
+}
+
+test "a long copy is one group" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let long = std.bytes.Bytes.new()
+        for i in 0..40u64 { long.push_str("  b$i(c, $i)\n") }
+        let body = long.to_str()?
+        assert repeated([("a.ts", "function a() {\n  x()\n${body}}\n"), ("b.ts", "function d(e) {\n${body}  return e\n}\n")], 20) == "same a.ts:3-42 b.ts:2-41"
+    }
+}
+
+test "a copy that differs in names stays, and so do three copies" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let one = "function a(x) {\n  const y = load(x, 1)\n  return y + 'one'\n}\n"
+        let two = "function b(q) {\n  const r = save(q, 2)\n  return r + 'two'\n}\n"
+        assert repeated([("a.ts", one.clone()), ("b.ts", two.clone())], 16) == "like a.ts:1-4 b.ts:1-4"
+        assert repeated([("a.ts", one.clone()), ("b.ts", one.clone()), ("c.ts", one.clone())], 16) == "same a.ts:1-4 b.ts:1-4 c.ts:1-4"
+        assert repeated([("a.ts", one.clone()), ("b.ts", one.clone()), ("c.ts", two.clone())], 16) == "like a.ts:1-4 b.ts:1-4 c.ts:1-4"
+    }
+}
+
+test "many copies in a row are one group, not a longer copy too" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let one = "function a(x) {\n  const y = load(x, 1)\n  return y + 'one'\n}\n"
+        assert repeated([("a.ts", std.text.repeat(one, 7)), ("b.ts", std.text.repeat(one, 3))], 16) == "same a.ts:1-4 a.ts:5-8 a.ts:9-12 a.ts:13-16 a.ts:17-20 a.ts:21-24 a.ts:25-28 b.ts:1-4 b.ts:5-8 b.ts:9-12"
+    }
+}
+
+test "a shorter copy of a long one is listed too, and lines count to the end of the last token" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let some = "  f(1, 2, 3) +\n  g(4, 5, 6) +\n"
+        let more = "  h(7, 8, 9) +\n  i(1, 2, 3) +\n"
+        assert repeated([("a.ts", "const a = x +\n${some}  1\n"), ("b.ts", "const b = y -\n$some${more}  2\n"), ("c.ts", "const c = z *\n$some${more}  3\n")], 16) == "same a.ts:2-3 b.ts:2-3 c.ts:2-3 | same b.ts:2-5 c.ts:2-5"
+        assert repeated([("a.ts", "const a = x +\n$some  `p\nq`"), ("b.ts", "const kk = y -\n  z +\n$some  `p\nq`")], 16) == "same a.ts:2-5 b.ts:3-6"
+        // More code may follow on that line.
+        assert repeated([("a.ts", "const a = x +\n$some  `p\nq` + r\n"), ("b.ts", "const kk = y -\n  z +\n$some  `p\nq`\nk()\n")], 16) == "same a.ts:2-5 b.ts:3-6"
+    }
+}
+
+test "a whole function may be half as large, if it calls the same things" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let one = "function a(x) {\n  const y = load(x, 1)\n  return y + 'one'\n}\n"
+        let two = "function b(q) {\n  const r = load(q, 2)\n  return r + 'two'\n}\n"
+        let other = "function b(q) {\n  const r = save(q, 2)\n  return r + 'two'\n}\n"
+        assert repeated([("a.ts", one.clone()), ("b.ts", two.clone())], 40) == "like a.ts:1-4 b.ts:1-4"
+        assert repeated([("a.ts", one.clone()), ("b.ts", other.clone())], 40) == ""
+        assert repeated([("a.ts", one.clone()), ("b.ts", two.clone())], 60) == ""
+        // The name of a Ruby method is not one it calls, and its calls need no brackets.
+        assert repeated([("a.rb", "def a(x)\n  y = load(x, 1)\n  save(y, 'one')\nend\n"), ("b.rb", "def b(q)\n  r = load(q, 2)\n  save(r, 'two')\nend\n")], 32) == "like a.rb:1-4 b.rb:1-4"
+        assert repeated([("a.rb", "def a\n  y = load @x, 1\n  save y, 'one'\nend\n"), ("b.rb", "def b\n  r = load @q, 2\n  save r, 'two'\nend\n")], 26) == "like a.rb:1-4 b.rb:1-4"
+        assert repeated([("a.rb", "def a\n  y = load @x, 1\n  save y, 'one'\nend\n"), ("b.rb", "def b\n  r = find @q, 2\n  drop r, 'two'\nend\n")], 26) == ""
+        // What is no variable is a call too.
+        let bare = "def a(v)\n  b\n  v = c\n  d { v }\n  e \"f #{v}\"\nend\n"
+        assert repeated([("a.rb", bare.clone()), ("b.rb", "def z(w)\n  b\n  w = c\n  d { w }\n  e \"g #{w}\"\nend\n")], 32) == "like a.rb:1-6 b.rb:1-6"
+        assert repeated([("a.rb", bare), ("b.rb", "def z(w)\n  h\n  w = i\n  j { w }\n  k \"g #{w}\"\nend\n")], 32) == ""
+        // A block of Ruby is part of the method around it, and may be a copy by itself.
+        assert repeated([("a.rb", "def a\n  b.each do |c|\n    d(c, 1)\n    e.f(c, 'g')\n  end\nend\n"), ("b.rb", "def h\n  i\n  j.each do |k|\n    d(k, 2)\n    l.f(k, 'm')\n  end\nend\n")], 32) == "like a.rb:2-5 b.rb:3-6"
+    }
+}

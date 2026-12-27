@@ -1,0 +1,222 @@
+/// The paths that a Ruby file reads, the names it declares, and its methods that only read a path.
+namespace bflog.reach_ruby
+
+const NONE: u64 = bflog.params.NONE
+
+/// What Rails gives every object or request, besides the lists of `bflog.purity_ruby`.
+const RAILS: [str; 11] = ["config", "logger", "env", "body", "routes", "application", "reflection", "klass", "model_name", "root", "referer"]
+
+/// What every record can do. Controllers have actions with some of these names.
+const RECORD: [str; 32] = [
+    "create", "create!", "update", "update!", "update_attributes", "save", "save!", "destroy", "destroy!", "delete", "reload", "touch", "set", "unset", "inc", "new", "build", "edit", "show", "where", "find_by", "find_by!", "find_or_create_by", "find_or_create_by!", "exists?", "order", "order_by", "limit", "includes", "joins", "pluck", "not",
+]
+
+/// What makes an object of ours, that others are named after.
+const LINKS: [str; 8] = ["belongs_to", "has_one", "has_many", "has_and_belongs_to_many", "embeds_one", "embeds_many", "embedded_in", "accepts_nested_attributes_for"]
+const FIELDS: [str; 5] = ["attr_reader", "attr_accessor", "field", "attribute", "enum"]
+
+/// Blocks whose methods belong to what includes the module.
+const OURS: [str; 3] = ["included", "prepended", "concerning"]
+
+/// Words in place of an object that say nothing about it.
+const EMPTY: [str; 7] = ["super", "yield", "nil", "true", "false", "it", "_1"]
+
+/// Words that go on after a value, so they are not given to it.
+const GOING_ON: [str; 6] = ["and", "or", "not", "in", "then", "rescue"]
+
+/// Whether the framework has an object or a method of this name. `session` is only its own behind another object.
+pub fn is_framework(name: str, rooted: bool) -> bool { bflog.lex.one_of(RAILS, name) || (bflog.lex.one_of(bflog.purity_ruby.FRAMEWORK, name) && !(rooted && name == "session")) }
+
+/// Whether every value, list or record has a method of this name.
+pub fn is_common(name: str) -> bool { bflog.lex.one_of(RECORD, name) || bflog.lex.one_of(bflog.purity_ruby.VALUES, name) || bflog.lex.one_of(bflog.purity_ruby.LISTS, name) }
+
+fn is_low(c: bflog.ruby.Code, i: u64) -> bool { c.is_name(i) && !bflog.lex.is_upper(c.src.byte(c.t[i].start)) }
+
+fn is_symbol(c: bflog.ruby.Code, i: u64) -> bool { i < c.t.len() && c.t[i].kind == bflog.lex.Kind.Text && c.src.byte(c.t[i].start) == ':' }
+
+/// `account` for `current_account` and `@account`, and an empty string for what says nothing about the object.
+fn root(word: str) -> str {
+    let w = if word.starts_with("@") { word[1..word.len()].clone() } else { word.clone() }
+    if w == "self" || w.starts_with("@") || w.starts_with("$$") || bflog.lex.one_of(EMPTY, w) { return "" }
+    if w.starts_with("current_") { w[8..w.len()].clone() } else { w }
+}
+
+/// The names read in a row from token `i` on, and the token after them. The last may be a call with arguments.
+fn chain(c: bflog.ruby.Code, i: u64) -> (Vec<str>, u64) {
+    let names: Vec<str> = []
+    let j = i
+    while c.is_dot(j) && c.is_name(j + 1) {
+        names.push(c.word(j + 1))
+        j += 2
+        if c.code(j) == 40 || c.code(j) == 123 { break }
+    }
+    (move names, j)
+}
+
+/// What is done with a path that ends before token `j`.
+fn use_of(c: bflog.ruby.Code, j: u64) -> bflog.reach.Use {
+    if j >= c.t.len() { return .Read }
+    if c.code(j) == 40 { return if c.code(j + 1) == 41 { .Read } else { .Given } }
+    if c.code(j) == 123 { return .Given }
+    if bflog.calls.sets(c.code(j)) { return .Set }
+    if c.t[j].first { return .Read }
+    let k = c.t[j].kind
+    // `a.b.c 1`, but not the text after `#{a.b.c}`.
+    let given = k == bflog.lex.Kind.Do || k == bflog.lex.Kind.Number || (k == bflog.lex.Kind.Text && c.src.byte(c.t[j].start) != '}') || (c.is_name(j) && !bflog.lex.one_of(GOING_ON, c.word(j)))
+    if given { .Given } else { .Read }
+}
+
+/// Whether what is declared at token `i` belongs to the class itself, or to one that a block makes.
+fn is_apart(c: bflog.ruby.Code, i: u64) -> bool {
+    let r = c.place[i]
+    while r != NONE {
+        let open = c.regions[r].open
+        if c.regions[r].what == bflog.ruby.What.Class { return c.code(open + 1) == 0x3C3C }
+        if c.regions[r].what == bflog.ruby.What.Do && !bflog.lex.one_of(OURS, c.word(c.statement_start(open))) { return true }
+        r = c.regions[r].up
+    }
+    false
+}
+
+/// Whether token `i` belongs to the body of a class or of the file, and not to a method.
+fn is_declaring(c: bflog.ruby.Code, i: u64) -> bool {
+    let r = c.place[i]
+    while r != NONE {
+        if c.regions[r].what == bflog.ruby.What.Method { return false }
+        if c.regions[r].what == bflog.ruby.What.Class { return true }
+        r = c.regions[r].up
+    }
+    true
+}
+
+/// The path that all of `from..to` is: `type.slug`, `self.type&.slug`, `@type.slug`.
+fn whole_path(c: bflog.ruby.Code, from: u64, to: u64) -> Vec<str> {
+    if from >= to { return [] }
+    let own = c.word(from)
+    let out: Vec<str> = []
+    if own.starts_with("@") && !own.starts_with("@@") { out.push(own[1..own.len()].clone()) } else if !is_low(c, from) { return [] } else if own != "self" { out.push(move own) }
+    let (names, end) = chain(c, from + 1)
+    if end != to { return [] }
+    for n in names { out.push(n.clone()) }
+    if out.len() < 2 { [] } else { out }
+}
+
+/// Whether `private` holds for what is declared at token `i`, in the body of its class.
+fn is_hidden(c: bflog.ruby.Code, marks: [(u64, bool)], i: u64) -> bool {
+    if i > 0 && !c.t[i].first {
+        if c.word(i - 1) == "private" || c.word(i - 1) == "protected" { return true }
+        if c.word(i - 1) == "public" { return false }
+    }
+    let out = false
+    for (at, hides) in marks { if at < i && c.place[at] == c.place[i] { out = hides } }
+    out
+}
+
+/// The shortcuts that `delegate` or `def_delegators` at token `i` declares.
+fn delegated(c: bflog.ruby.Code, i: u64, class: str, hidden: bool, mut out: bflog.reach.Part) {
+    let w = c.word(i)
+    let from = if c.code(i + 1) == 40 { i + 2 } else { i + 1 }
+    let to = if from == i + 2 { c.mate[i + 1] } else { c.statement_end(i, c.t.len()) }
+    if to == NONE || from >= to { return }
+    let line = c.t[i].line
+    let given: Vec<str> = []
+    let goal = ""
+    let prefix = ""
+    let private = hidden
+    for j in from..to {
+        let key = c.is_label(j) || (is_symbol(c, j) && c.code(j + 1) == bflog.lex.FAT_ARROW)
+        if !key {
+            if c.t[j].kind == bflog.lex.Kind.Text && !(j > from && (c.code(j - 1) == 58 || c.code(j - 1) == bflog.lex.FAT_ARROW)) { for w in bflog.inputs.words_in(c, j, j + 1) { given.push(w.clone()) } }
+            continue
+        }
+        if j + 2 >= to { continue }
+        let word = bflog.calls.named(c.src, c.t.view_of(), j)
+        let value = if is_symbol(c, j + 2) { bflog.calls.named(c.src, c.t.view_of(), j + 2) } else { c.word(j + 2) }
+        if word == "to" { goal = move value } else if word == "prefix" { if value != "false" { prefix = move value } } else if word == "private" { private = value == "true" || private }
+    }
+    if w != "delegate" {
+        if given.len() < 2 { return }
+        goal = given.remove(0) catch { _ => return }
+        if w == "def_delegator" {
+            let name = given[given.len() - 1].clone()
+            given.truncate(1)
+            shorten(mut out, class, name, root(goal), given[0], line, private)
+            return
+        }
+    }
+    if goal.len() == 0 { return }
+    if prefix == "true" { prefix = goal.clone() }
+    for g in given { shorten(mut out, class, if prefix.len() > 0 { "${prefix}_$g" } else { g.clone() }, root(goal), g, line, private) }
+}
+
+fn shorten(mut out: bflog.reach.Part, class: str, name: str, through: str, thing: str, line: u64, hidden: bool) {
+    out.declared.push(name.clone())
+    out.methods.push("$class#$name")
+    if through.len() == 0 { return }
+    out.shorts.push(bflog.reach.Short { class: class.clone(), name: name.clone(), path: [through.clone(), thing.clone()], line, hidden, hands: true })
+}
+
+pub fn read(src: str, l: bflog.lex.Lang, path: str) -> bflog.reach.Part {
+    let c = bflog.ruby.read(src, l)
+    let out = bflog.reach.Part {}
+    for x in c.classes {
+        out.kin.push(bflog.reach.Kin { name: x.name.clone(), mixins: x.mixins.clone(), parents: x.parents.clone(), within: x.within.clone() })
+    }
+    // Where `private` or `public` stands alone.
+    let marks: Vec<(u64, bool)> = []
+    for i in 0..c.t.len() {
+        let w = c.word(i)
+        if !c.t[i].first || (w != "private" && w != "protected" && w != "public") { continue }
+        if i + 1 >= c.t.len() || c.t[i + 1].first || c.code(i + 1) == 59 { marks.push((i, w != "public")); continue }
+        if w == "public" { continue }
+        if c.class_of(i) is .Some(k) { if !is_apart(c, i) { for w in bflog.inputs.words_in(c, i + 1, c.statement_end(i, c.t.len())) { out.hides.push("${c.classes[k].name}#$w") } } }
+    }
+    for m in c.methods {
+        out.declared.push(m.name.clone())
+        let at = c.regions[m.area].open
+        if m.own || is_apart(c, at) { continue }
+        out.methods.push("${m.class}#${m.name}")
+        if m.class.len() == 0 || m.names.len() > 0 { continue }
+        let body = c.statements(m.from, m.to)
+        if body.len() != 1 || body[0].1 != body[0].2 { continue }
+        let way = whole_path(c, body[0].0, body[0].1)
+        if way.len() == 0 { continue }
+        out.shorts.push(bflog.reach.Short { class: m.class.clone(), name: m.name.clone(), path: move way, line: c.t[at].line, hidden: is_hidden(c, marks.view_of(), at), hands: false })
+    }
+    let schema = path.ends_with("schema.rb")
+    let next: u64 = 0
+    for i in 0..c.t.len() {
+        if c.t[i].kind == bflog.lex.Kind.Text {
+            if is_symbol(c, i) && is_declaring(c, i) { out.declared.push(bflog.calls.named(c.src, c.t.view_of(), i)) }
+            // `t.string "name"`
+            if schema && i > 2 && c.is_dot(i - 2) && c.word(i - 3) == "t" { out.declared.push(bflog.calls.named(c.src, c.t.view_of(), i)) }
+        }
+        let w = c.word(i)
+        if c.t[i].first && (w == "delegate" || w == "def_delegators" || w == "def_delegator") { if c.class_of(i) is .Some(k) { if !is_apart(c, i) { delegated(c, i, c.classes[k].name, is_hidden(c, marks.view_of(), i), mut out) } } }
+        if c.t[i].first && (bflog.lex.one_of(LINKS, w) || bflog.lex.one_of(FIELDS, w)) {
+            let j = if c.code(i + 1) == 40 { i + 2 } else { i + 1 }
+            while is_symbol(c, j) {
+                let name = bflog.calls.named(c.src, c.t.view_of(), j)
+                if c.class_of(i) is .Some(k) { out.fields.push("${c.classes[k].name}#$name") }
+                if bflog.lex.one_of(LINKS, w) { out.nouns.push(move name) }
+                if c.code(j + 1) != 44 { break }
+                j += 2
+            }
+        }
+        // `enum role: [...]`
+        if i > 0 && c.is_label(i) && c.word(i - 1) == "enum" { out.declared.push(w.clone()) }
+        if i < next { continue }
+        let begins = c.is_dot(i) && i > 0 && c.is_name(i + 1)
+        let held = w.starts_with("@") || c.is_name(i)
+        if !begins && !(held && c.is_dot(i + 1)) { continue }
+        let (names, end) = chain(c, if begins { i } else { i + 1 })
+        next = end
+        // What a constant gives is its own affair, and so is `A::b.c`.
+        if !begins && (bflog.lex.is_upper(c.src.byte(c.t[i].start)) || (i > 0 && c.code(i - 1) == 0x3A3A)) { continue }
+        let all: Vec<str> = []
+        if !begins && w != "self" { all.push(root(w)) }
+        for n in names { all.push(n.clone()) }
+        bflog.reach.note(mut out, c.src, c.t[i], move all, !begins, use_of(c, end))
+    }
+    out
+}

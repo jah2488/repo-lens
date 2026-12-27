@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Repo Lens</title>
+  <script id="theme-init">(() => { let saved = null; try { saved = localStorage.getItem('repo-lens-theme'); } catch { /* File URLs may disable storage. */ } document.documentElement.dataset.theme = saved === 'light' || saved === 'dark' ? saved : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'; })();</script>
+  <style>/* REPORT_CSS */</style>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to report</a>
+  <div class="rl">
+  <aside class="side">
+    <a class="brand" href="#overview"><svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><circle cx="10" cy="10" r="7" fill="none" stroke="var(--teal)" stroke-width="2.5"/><circle cx="10" cy="10" r="2.5" fill="var(--teal)"/><path d="M15.5 15.5 20 20" stroke="var(--teal)" stroke-width="2.5" stroke-linecap="round"/></svg>Repo Lens</a>
+    <nav aria-label="Audit sections">
+      /* SIDEBAR */
+    </nav>
+    <div class="side-foot"><span id="project-name"></span><span id="revision"></span><span id="identity"></span><span id="run-state"></span><button id="theme-toggle" aria-label="Toggle dark mode" aria-pressed="true">Light mode</button></div>
+  </aside>
+  <div class="workspace">
+    <main id="main" class="page" tabindex="-1"></main>
+    <footer>Repo Lens <span>Measurements and source review carry separate evidence.</span></footer>
+  </div>
+  </div>
+  <dialog id="source-dialog" aria-labelledby="source-title">
+    <header class="source-head"><div><h2 id="source-title"></h2><p id="source-meta"></p></div><div class="topbar-actions"><a id="focus-source" href="#files">All file results</a><button id="task-from-source">Create file task</button><button id="close-source" aria-label="Close source">Close <kbd>Esc</kbd></button></div></header>
+    <div class="source-tools"><span><i class="key covered"></i>Executed <i class="key missed"></i>Uncovered <i class="key neutral"></i>Unmeasured / non-executable</span><button id="next-miss">Next uncovered line</button></div>
+    <section id="source-rationale"></section><div class="source-scroll"><section id="flog-explanation" hidden></section><div id="source-code" class="code"></div></div>
+  </dialog>
+  <dialog id="finding-reader" aria-labelledby="reader-title">
+    <header class="reader-bar"><span id="reader-id"></span><button class="btn btn--secondary" id="close-reader" aria-label="Close finding">Close <kbd>Esc</kbd></button></header>
+    <article id="reader-body"></article>
+    <div class="reader-actions" id="reader-actions" role="group" aria-label="Create agent task"></div>
+  </dialog>
+  <dialog id="live-dialog" aria-labelledby="live-title">
+    <h2 id="live-title">Live measurement</h2><pre id="live-detail" role="status" style="white-space:pre-wrap"></pre>
+    <button id="live-run" hidden>Run measurement</button><button id="live-close">Close</button>
+  </dialog>
+  <dialog id="task-dialog" aria-labelledby="task-dialog-title">
+    <header class="source-head"><div><h2 id="task-dialog-title">Agent task</h2><p id="task-evidence-state"></p></div><button id="close-task" aria-label="Close task editor">Close <kbd>Esc</kbd></button></header>
+    <div class="task-body">
+      <div class="task-controls"><label for="task-mode">Task mode</label><select id="task-mode"><option value="investigate">Investigate</option><option value="regression">Add regression test</option><option value="architecture">Improve architecture</option><option value="harness">Improve agent harness</option><option value="fix">Fix confirmed defect</option></select><span id="task-mode-note" class="muted"></span></div>
+      <p class="subtle">Drafts stay in this browser for this snapshot. Export a copy for Claude or Codex. Creating or exporting a task does not execute checks.</p>
+      <div class="task-columns"><div id="task-fields"></div><div class="task-preview"><label for="task-markdown">Markdown preview</label><textarea id="task-markdown" readonly spellcheck="false"></textarea></div></div>
+    </div>
+    <footer class="task-footer"><div><strong id="task-verification-state"></strong><p id="task-save-state" class="subtle"></p><p id="task-feedback" role="status"></p></div><div class="topbar-actions"><button id="copy-task">Copy Markdown</button><button id="download-task">Download Markdown</button></div></footer>
+  </dialog>
+  <script type="application/json" id="report-data">/* REPORT_DATA */</script>
+  <script type="application/json" id="syntax-data">/* SYNTAX */</script>
+  <script type="application/json" id="file-index">/* FILE_INDEX */</script>
+  <script type="application/json" id="task-origin">/* TASK_ORIGIN */</script>
+  <script type="application/json" id="history-data">/* HISTORY_DATA */</script>
+  <script type="application/json" id="history-link">/* HISTORY_LINK */</script>
+  <script type="application/json" id="map-views">/* MAP_VIEWS */</script>
+  <script>/* REPORT_JS */</script>
+</body>
+</html>

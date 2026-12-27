@@ -1,0 +1,184 @@
+/// The methods of each Ruby class, and the names in them that may be its own.
+namespace bflog.cohesion_ruby
+
+const NONE: u64 = bflog.params.NONE
+
+/// Methods of an object that take the names of its fields: `update(a: 1)`, `inc(b: 1)`.
+const WRITERS: [str; 20] = ["update", "update!", "update_attribute", "update_attribute!", "update_attributes", "update_attributes!", "update_column", "update_columns", "assign_attributes", "write_attribute", "read_attribute", "set", "unset", "inc", "push", "pull", "pull_all", "add_to_set", "touch", "increment!"]
+
+/// Blocks whose methods belong to what includes the module.
+const OURS: [str; 3] = ["included", "prepended", "concerning"]
+
+/// Options that say for which methods another one runs, or when.
+const CONDITIONS: [str; 4] = ["if", "unless", "only", "except"]
+
+@derive(Copy, Eq)
+enum Home { Object, Class, Apart }
+
+/// Whether the method at token `i` is one of an object, of the class itself, or of something that a block makes.
+fn home(c: bflog.ruby.Code, i: u64) -> Home {
+    let r = c.place[i]
+    while r != NONE {
+        let open = c.regions[r].open
+        if c.regions[r].what == bflog.ruby.What.Class { return if c.code(open + 1) == 0x3C3C { .Class } else { .Object } }
+        if c.regions[r].what == bflog.ruby.What.Do {
+            let w = c.word(c.statement_start(open))
+            if w == "class_methods" { return .Class }
+            if !bflog.lex.one_of(OURS, w) { return .Apart }
+        }
+        r = c.regions[r].up
+    }
+    .Apart
+}
+
+/// Whether statements in region `r` are said by the class, as those of `included do` are.
+fn is_body(c: bflog.ruby.Code, r: u64) -> bool {
+    if r == NONE { return false }
+    c.regions[r].what == bflog.ruby.What.Class || (c.regions[r].what == bflog.ruby.What.Do && bflog.lex.one_of(OURS, c.word(c.statement_start(c.regions[r].open))) && is_body(c, c.regions[r].up))
+}
+
+fn is_symbol(c: bflog.ruby.Code, i: u64) -> bool { i < c.t.len() && c.t[i].kind == bflog.lex.Kind.Text && c.src.byte(c.t[i].start) == ':' }
+
+/// The symbols in `from..to` that a call is given: `send(:b)`, `run if: :b`. Not keys, as in `h[:b]` and `:b => 1`, nor what is compared, nor `&:b`, which is called on something else.
+fn handed(c: bflog.ruby.Code, from: u64, to: u64) -> Map<u64, bool> {
+    let out: Map<u64, bool> = Map.new()
+    for n in from..to {
+        if !c.is_name(n) || bflog.lex.one_of(bflog.calls.RESERVED, c.word(n)) { continue }
+        let (at, end) = bflog.purity_ruby.arguments(c, n, to)
+        let j = at
+        while j < end {
+            let (before, next) = (c.code(j - 1), c.code(j + 1))
+            // After a value `[` looks something up and `{` opens a block.
+            let value = before == 41 || before == 93 || before == 125 || (before == 0 && (c.t[j - 1].kind == bflog.lex.Kind.Name || c.t[j - 1].kind == bflog.lex.Kind.Word))
+            let k = c.code(j)
+            if c.t[j].kind == bflog.lex.Kind.Do || (k == 123 && (value || before == bflog.lex.THIN_ARROW)) || (k == 91 && value && c.t[j - 1].end == c.t[j].start) { j = c.past(j); continue }
+            if (is_symbol(c, j) || c.word(j).starts_with("%i")) && next != bflog.lex.FAT_ARROW && before != 38 && !c.is_dot(j + 1) && !compares(before) && !compares(next) { out.insert(j, true) }
+            j += 1
+        }
+    }
+    out
+}
+
+fn compares(code: u64) -> bool { code == 0x3D3D || code == 0x213D || code == 0x3D3D3D }
+
+/// Notes the names in `from..to` that may be of the object itself. `locals` are not.
+fn names(c: bflog.ruby.Code, mut m: bflog.cohesion.Member, locals: [str], from: u64, to: u64) {
+    let given = handed(c, from, to)
+    for i in from..to {
+        let x = c.t[i]
+        if x.kind == bflog.lex.Kind.Text {
+            if given.lookup(i) is .Some(_) { for w in bflog.inputs.words_in(c, i, i + 1) { m.said.push(w.clone()) } }
+            // `self[:a]`, `attributes[:a]`, `attributes.fetch(:a)`
+            let bag = if i > 1 && c.code(i - 1) == 91 { c.word(i - 2) } else if i > 3 && c.code(i - 1) == 40 && c.word(i - 2) == "fetch" { c.word(i - 4) } else { "" }
+            if bag == "self" || bag == "attributes" { let name = bflog.calls.named(c.src, c.t.view_of(), i); m.uses.push("@$name"); m.uses.push(move name) }
+            continue
+        }
+        if x.kind != bflog.lex.Kind.Name && x.kind != bflog.lex.Kind.Word { continue }
+        let w = c.word(i)
+        if w.starts_with("@") { m.uses.push(move w); continue }
+        if w == "self" && c.code(i + 1) == 91 {
+            m.uses.push("[]")
+            if c.mate[i + 1] != NONE { if bflog.calls.sets(c.code(c.mate[i + 1] + 1)) { m.uses.push("[]=") } }
+        }
+        // `self << a`
+        if w == "self" && i + 1 < to { if c.t[i + 1].kind == bflog.lex.Kind.Op { m.uses.push(c.word(i + 1)) } }
+        // `attributes` holds all fields, so sharing it says nothing.
+        if !c.is_name(i) || w == "attributes" { continue }
+        let on_self = i > 1 && c.is_dot(i - 1) && c.word(i - 2) == "self"
+        if i > 0 && (c.is_dot(i - 1) && !on_self || c.code(i - 1) == 0x3A3A) { continue }
+        // `f(a:)` hands on `a`, `f(a: 1)` only names it.
+        if c.is_label(i) && !(i + 2 >= c.t.len() || c.code(i + 2) == 41 || c.code(i + 2) == 44 || c.code(i + 2) == 125) { continue }
+        if !on_self && bflog.lex.one_of(locals, w) && c.code(i + 1) != 40 { continue }
+        if on_self && bflog.calls.sets(c.code(i + 1)) { m.uses.push("$w=") }
+        if bflog.lex.one_of(WRITERS, w) {
+            let (at, end) = bflog.purity_ruby.arguments(c, i, to)
+            let s = at
+            for e in bflog.calls.cuts(c.t.view_of(), c.mate.view_of(), at, end) { if s < e && (c.is_label(s) || is_symbol(c, s)) { m.uses.push(bflog.calls.named(c.src, c.t.view_of(), s)) }; s = e + 1 }
+        }
+        m.uses.push(move w)
+    }
+}
+
+/// Statements that name methods which may be a parent's.
+const HOOKS: [str; 4] = ["before_", "after_", "around_", "skip_"]
+
+/// The names that the statement at token `i`, in the body of a class, puts in relation: `before_save :a, if: :b`.
+/// Gives back those that may be fields: `property :a`, `validates :a`.
+fn relate(c: bflog.ruby.Code, mut u: bflog.cohesion.Unit, i: u64) -> Vec<str> {
+    let w = c.word(i)
+    let end = c.statement_end(i, c.regions[c.place[i]].to)
+    if bflog.lex.is_upper(c.src.byte(c.t[i].start)) && c.code(i + 1) == 61 { u.state.push(move w); return [] }
+    if w == "alias" && i + 2 < c.t.len() {
+        let name = bflog.calls.named(c.src, c.t.view_of(), i + 1)
+        u.ties.push((name.clone(), bflog.calls.named(c.src, c.t.view_of(), i + 2)))
+        u.state.push(move name)
+        return []
+    }
+    let given: Vec<str> = []
+    let key = ""
+    for j in i + 1..end {
+        if c.is_label(j) { key = c.word(j) }
+        if !is_symbol(c, j) && !c.word(j).starts_with("%i") { continue }
+        for name in bflog.inputs.words_in(c, j, j + 1) {
+            if key.len() == 0 { given.push(name.clone()); continue }
+            if bflog.lex.one_of(CONDITIONS, key) || (w == "delegate" && key == "to") { for g in given { u.ties.push((g.clone(), name.clone())) } }
+        }
+    }
+    if w == "delegate" { for g in given { u.state.push(g.clone()) } }
+    if w == "alias_method" && given.len() == 2 { u.state.push(given[0].clone()); u.ties.push((given[0].clone(), given[1].clone())) }
+    for h in HOOKS { if w.starts_with(h) { return [] } }
+    // Only what is passed itself: not `:b` in `scope :a, -> { order(:b) }`.
+    let own: Vec<str> = []
+    let (from, to) = bflog.purity_ruby.arguments(c, i, end)
+    let s = from
+    for e in bflog.calls.cuts(c.t.view_of(), c.mate.view_of(), from, to) { if is_symbol(c, s) && (s + 1 == e || c.t[s + 1].kind == bflog.lex.Kind.Do) { own.push(bflog.calls.named(c.src, c.t.view_of(), s)) }; s = e + 1 }
+    own
+}
+
+pub fn read(src: str, l: bflog.lex.Lang) -> bflog.cohesion.Part {
+    let c = bflog.ruby.read(src, l)
+    let out = bflog.cohesion.Part { known: bflog.purity_ruby.declared(c) }
+    // For each class, its objects and itself. One that is opened again, as by `class << self`, is the same.
+    let first: Map<str, u64> = Map.new()
+    let of: Vec<u64> = []
+    for i in 0..c.classes.len() {
+        let k: view bflog.ruby.Class = c.classes[i]
+        for loose in [false, true] { out.units.push(bflog.cohesion.Unit { name: k.name.clone(), loose, line: c.t[c.regions[k.block].open].line }) }
+        of.push(first.lookup(k.name) ?? i)
+        if of[i] == i { first.insert(k.name.clone(), i) }
+    }
+    for m in c.methods {
+        let open = c.regions[m.area].open
+        let .Some(k) = c.class_of(open) else { continue }
+        // `class << a`
+        if c.classes[k].name.len() == 0 { continue }
+        let at = home(c, open)
+        if at == Home.Apart { continue }
+        let own = m.own || at == Home.Class
+        let to = std.num.min(c.regions[c.regions[m.area].up].to, c.t.len())
+        let scope = bflog.purity_ruby.scope_of(c, m, open, to, own)
+        let member = bflog.cohesion.Member { name: m.name.clone(), line: c.t[open].line, uses: [], said: [] }
+        let (_, next) = bflog.calls.header(c.src, c.t.view_of(), open)
+        // What a parameter is by default may be a method: `def a(b = c)`.
+        let given: Vec<str> = []
+        for n in m.names { given.push(n.name.clone()) }
+        for i in std.num.min(next, m.from)..m.from { let before = c.code(i - 1); if before == 42 || before == 0x2A2A || before == 38 { given.push(c.word(i)) } }
+        names(c, mut member, given.view_of(), std.num.min(next, m.from), m.from)
+        names(c, mut member, scope.names().view_of(), m.from, to)
+        // `self.a = 1` makes `a` a field, if nothing says so.
+        for w in member.uses { if w.len() > 1 && w.ends_with("=") && !w.starts_with("[") && !bflog.lex.one_of(["==", "<=", ">=", "!=", "==="], w) { out.known.fields.push((c.classes[k].name.clone(), w[0..w.len() - 1].clone(), .Plain)) } }
+        out.units[of[k] * 2 + (if own { 1u64 } else { 0u64 })].add(move member)
+    }
+    for i in 0..c.t.len() {
+        if !c.t[i].first || !is_body(c, c.place[i]) { continue }
+        let .Some(k) = c.class_of(i) else { continue }
+        for name in relate(c, mut out.units[of[k] * 2], i) { out.known.fields.push((c.classes[k].name.clone(), name.clone(), .Plain)) }
+        let _ = relate(c, mut out.units[of[k] * 2 + 1], i)
+    }
+    // `class A < Struct.new(:b)`
+    for k in c.classes {
+        let open = c.regions[k.block].open
+        for j in open..c.statement_end(open, c.regions[k.block].to) { if c.t[j].line != c.t[open].line { break }; if is_symbol(c, j) { out.known.fields.push((k.name.clone(), bflog.calls.named(c.src, c.t.view_of(), j), .Plain)) } }
+    }
+    out
+}

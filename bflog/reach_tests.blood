@@ -1,0 +1,326 @@
+namespace bflog.tests.reach
+
+/// What the examples read: an account with a type and an owner.
+const MODELS: str = "class Account\n  field :name\n  belongs_to :type\n  has_one :owner\n  def plan(x); end\nend\nclass TypesController\n  def update; end\n  def reload; end\n  def where; end\nend\nclass Type\n  field :slug\n  field :paid\n  def upgrade(x); end\nend\n"
+const TYPES: str = "export interface Account { type: Type; owner?: User; list: string[] }\ntype Type = {\n  slug: string\n  paid?: boolean\n  upgrade(x: number): void\n}\nclass User {\n  mail = ''\n  get slug() { return 1 }\n}\n"
+
+fn survey(move files: Vec<(str, str)>) -> bflog.reach.Survey needs { std.tasks.Tasks } {
+    let read: Vec<(str, Option<str>)> = []
+    for (path, text) in move files { read.push((move path, .Some(move text))) }
+    bflog.reach.read(bflog.sort_files(move read))
+}
+
+/// Every object that is reached through: `account.type 1: paid 2, slug 1`, with the number of files.
+fn objects(move files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for o in bflog.reach.objects(survey(move files)) {
+        let things: Vec<str> = []
+        for (name, n) in o.things { things.push("$name $n") }
+        out.push("${o.name} ${o.files}: ${std.text.join(things, ", ")}")
+    }
+    std.text.join(out, "; ")
+}
+
+/// Every place that passes by a shortcut: `account.type.slug, account.plan_name: b.rb:1`.
+fn passed(move files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for p in bflog.reach.passed(survey(move files)) {
+        let places: Vec<str> = []
+        for x in p.places { places.push("${x.path}:${x.line}") }
+        out.push("${p.path}, ${p.instead}: ${std.text.join(places, " ")}")
+    }
+    std.text.join(out, "; ")
+}
+
+fn change(move before: Vec<(str, str)>, move after: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for n in bflog.reach.compare(survey(move before), survey(move after)) { out.push("${n.path}:${n.line} ${n.text}") }
+    std.text.join(out, "; ")
+}
+
+test "ruby: what is a path" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (code, want) in [
+            ("a(account.type.slug)", "account.type 1: slug 1"), ("@account.type.slug", "account.type 1: slug 1"), ("current_account.type.slug", "account.type 1: slug 1"),
+            ("account&.type&.slug", "account.type 1: slug 1"), ("account\n  .type\n  .slug", "account.type 1: slug 1"), ("x = \"a #{account.type.slug} b\"", "account.type 1: slug 1"),
+            ("account.type.paid?", "account.type 1: paid? 1"), ("account.type.slug = 1", "account.type 1: slug 1"), ("account.type.upgrade(1)", "account.type 1: upgrade 1"), ("account.type.upgrade 1", "account.type 1: upgrade 1"),
+            ("account.owner.type_id", "account.owner 1: type_id 1"), ("account.owner.type_ids", "account.owner 1: type_ids 1"),
+            // Two steps too many are two objects.
+            ("shelf.account.type.slug", "account.type 1: slug 1; shelf.account 1: type 1"),
+            // Behind a call, the first name is an object too.
+            ("find(1).account.type.slug", "account.type 1: slug 1"), ("list[0].account.type.slug", "account.type 1: slug 1"),
+            ("account.type.slug; account.type.slug; account.type.paid", "account.type 1: slug 2, paid 1"),
+        ] { assert objects([("a.rb", MODELS), ("b.rb", code.clone()), ("c.rb", "class Shelf\n  has_one :account\nend")]) == want }
+    }
+}
+
+test "ruby: an object of ours may share its name with a method that everything has" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let models = "class Chapter\n  belongs_to :volume\nend\nclass Volume\n  field :state\n  field :order\n  has_one :message\nend\nclass Message\n  field :text\nend\nclass Shelf\n  def chapter; end\nend"
+        for (code, want) in [
+            ("chapter.volume.state", "chapter.volume 1: state 1"), ("session.volume.state", "session.volume 1: state 1"), ("self.chapter.volume.state", "chapter.volume 1: state 1"),
+            ("shelf.chapter.volume", "shelf.chapter 1: volume 1"), ("shelf.volume.message", "shelf.volume 1: message 1"), ("volume.message.text", "volume.message 1: text 1"),
+            // A field is no object.
+            ("shelf.volume.order", ""), ("shelf.set.volume", ""), ("volume.errors.state", ""), ("params.volume.state", ""), ("x.order.volume.state", ""),
+            // Nor is a class of Ruby that ours only adds to.
+            ("shelf.method.volume", ""),
+        ] { assert objects([("a.rb", "$models\nclass Set\n  field :set\nend\nclass Log\n  has_many :errors\nend"), ("b.rb", code.clone())]) == want }
+        assert std.text.starts_with(passed([("a.rb", "$models\nclass Shelf\n  has_one :chapter\n  def ship = chapter.volume\nend"), ("b.rb", "shelf.chapter.volume")]), "shelf.chapter.volume, shelf.ship")
+    }
+}
+
+test "ruby: what is no path" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for code in [
+            "account.type", "type.slug", "self.type.slug", "Account.type.slug", "A::B.account.type.slug", "A::account.type.slug", "$$account.type.slug",
+            // Text, lists and what the framework gives.
+            "account.name.to_s", "account.owner.id", "account.errors.slug", "account.class.type", "params.type.slug", "accounts.first.type.slug",
+            // An action of a controller has the name of what every record can do.
+            "account.type.update(a)", "account.reload.slug", "account.owner.where(a)",
+            // Nobody here declares it.
+            "account.type.other", "account.other.slug",
+            // A method with arguments gives anything.
+            "account.plan(1).slug", "account.plan(1).type.other", "account.plan { 1 }.type.other", "account.type(1).slug",
+            "# account.type.slug", "'account.type.slug'", "a account, type.slug", "super.type.slug", "yield.type.slug", "nil.type.slug", "it.type.slug", "_1.type.slug",
+        ] { assert objects([("a.rb", MODELS), ("b.rb", code.clone())]) == "" }
+        assert objects([("a.rb", MODELS), ("test/b_test.rb", "account.type.slug")]) == ""
+    }
+}
+
+test "ruby: what declares a name" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for code in ["attr_reader :b, :c", "delegate :b, :c, to: :d", "D = Struct.new(:b, :c)", "field :b\n  field :c, type: String", "def b; end\n  def c; end", "def self.b; end\n  attr_accessor :c", "belongs_to :b\n  enum :c, [1]", "belongs_to :b\n  enum c: [1]"] {
+            assert objects([("a.rb", "class A\n  ${code.clone()}\nend"), ("b.rb", "a.b.c")]) == "a.b 1: c 1"
+        }
+        assert objects([("a.rb", "class A\n  def x\n    call(:b, :c)\n  end\nend"), ("b.rb", "a.b.c")]) == ""
+        assert objects([("db/schema.rb", "create_table \"as\" do |t|\n  t.string \"b\"\n  t.integer \"c\", null: false\nend"), ("b.rb", "a.b.c")]) == "a.b 1: c 1"
+    }
+}
+
+test "web: what is a path" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (code, want) in [
+            ("a(account.type.slug)", "account.type 1: slug 1"), ("account?.type?.slug", "account.type 1: slug 1"), ("account!.type!.slug", "account.type 1: slug 1"), ("currentAccount.type.slug", "account.type 1: slug 1"),
+            ("const x = `a $${account.type.slug} b`", "account.type 1: slug 1"), ("<A b={account.type.slug} />", "account.type 1: slug 1"), ("props.account.type.slug", "account.type 1: slug 1"), ("this.account.type.slug", "account.type 1: slug 1"),
+            ("this.props.account.type.slug", "account.type 1: slug 1"), ("account.type.upgrade(1)", "account.type 1: upgrade 1"), ("find(1).account.type.slug", "account.type 1: slug 1"), ("(await find()).account.type.slug", "account.type 1: slug 1"),
+            ("response.data.account.type.slug", "account.type 1: slug 1"), ("account\n  .type\n  .slug", "account.type 1: slug 1"), ("account.owner.mail", "account.owner 1: mail 1"), ("this.#account.type.slug", "account.type 1: slug 1"), ("f({ import: a, b })\naccount.type.slug", "account.type 1: slug 1"), ("text.type.slug", "text.type 1: slug 1"), ("import.meta.env\naccount.type.slug", "account.type 1: slug 1"),
+        ] { assert objects([("a.ts", TYPES), ("b.tsx", code.clone())]) == want }
+    }
+}
+
+test "web: what is no path" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for code in [
+            "account.type", "this.type.slug", "props.type.slug", "Account.type.slug", "account.list.length", "account.list.map(a)", "event.target.type", "window.location.slug", "context.params.slug", "response.data.slug", "account.type.other", "account.other.slug",
+            "import { account } from './c'\naccount.type.slug", "import account from './c'\naccount.type.slug", "import * as account from './c'\naccount.type.slug", "import { x as account } from './c'\naccount.type.slug", "const account = require('./c')\naccount.type.slug", "const { account } = require('./c')\naccount.type.slug",
+            "null.type.slug", "undefined.type.slug", "account.type(1).slug", "account.type[0].slug", "// account.type.slug", "'account.type.slug'",
+        ] { assert objects([("a.ts", TYPES), ("b.tsx", code.clone())]) == "" }
+        assert objects([("a.ts", TYPES), ("b.test.ts", "account.type.slug")]) == ""
+    }
+}
+
+test "the object that most files reach through comes first" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert objects([("a.rb", MODELS), ("b.rb", "account.type.slug"), ("c.rb", "account.type.paid\naccount.owner.slug\naccount.owner.slug\naccount.owner.slug")]) == "account.type 2: paid 1, slug 1; account.owner 1: slug 3"
+        // Of two in as many files, the one with more places.
+        assert objects([("a.rb", MODELS), ("b.rb", "account.owner.slug\naccount.type.slug\naccount.type.slug")]) == "account.type 1: slug 2; account.owner 1: slug 1"
+    }
+}
+
+test "an object of Ruby is not one of the web" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert objects([("a.rb", MODELS), ("a.ts", TYPES), ("b.rb", "account.type.slug"), ("c.ts", "account.type.paid")]) == "account.type 1: slug 1; account.type 1: paid 1"
+    }
+}
+
+fn account(body: str) -> Vec<(str, str)> { [("a.rb", "$MODELS\nclass Account\n  $body\nend"), ("b.rb", "account.type.slug")] }
+
+test "ruby: a place that passes by a shortcut" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for body in [
+            "def tier = type.slug", "def tier; type.slug; end", "def tier\n    self.type.slug\n  end", "def tier\n    type&.slug\n  end", "def tier\n    @type.slug\n  end",
+            "delegate :slug, to: :type, prefix: :tier", "private\n  def x; end\n  public\n  def tier = type.slug", "private\n  public def tier = type.slug", "included do\n    def tier = type.slug\n  end", "prepended do\n    def tier = type.slug\n  end", "concerning :Plans do\n    def tier = type.slug\n  end",
+        ] { assert std.text.starts_with(passed(account(body.clone())), "account.type.slug, account.tier") }
+        assert passed(account("delegate :paid, :slug, to: :type, allow_nil: true")) == "account.type.slug, account.slug: b.rb:1"
+        assert passed(account("delegate :slug, to: :type, prefix: true")) == "account.type.slug, account.type_slug: b.rb:1"
+        assert passed(account("delegate :slug, to: :type, prefix: false")) == "account.type.slug, account.slug: b.rb:1"
+        for body in ["delegate(*%i[paid slug], to: :type)", "delegate :slug, :to => :type"] { assert std.text.starts_with(passed(account(body.clone())), "account.type.slug, account.slug") }
+        assert passed(account("def_delegators :@type, :paid, :slug")) == "account.type.slug, account.slug: b.rb:1"
+        assert passed(account("def_delegator :type, :slug, :tier")) == "account.type.slug, account.tier: b.rb:1"
+    }
+}
+
+test "ruby: what is no shortcut" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for body in [
+            "def tier(x) = type.slug", "def self.tier = type.slug", "def tier = type.slug + 1", "def tier\n    log\n    type.slug\n  end", "def tier = type.slug if x", "def tier = type.slug(1)", "def tier = owner.type.slug", "def tier = Type.slug",
+            "private\n  def tier = type.slug", "private def tier = type.slug", "def tier = type.slug\n  private :tier", "protected\n\n  def x; end\n  def tier = type.slug", "delegate :slug, to: :type, private: true", "delegate :slug, to: :class", "private\n  delegate :slug, to: :type",
+            // Of the class, not of what it makes.
+            "class << self\n    delegate :slug, to: :type\n  end", "class << self\n    def tier = type.slug\n  end", "class_methods do\n    def tier = type.slug\n  end", "class_methods do\n    delegate :slug, to: :type\n  end", "Plan = Struct.new(:type) do\n    def tier = type.slug\n  end",
+            "def tier = type.slug\n  private *%i[level tier]", "def tier = type.slug\nend\nclass Account\n  private :tier", "def tier = type.slug\nend\nclass Account\n  def tier = 1",
+        ] { assert passed(account(body.clone())) == "" }
+        // Of another class.
+        assert passed([("a.rb", "$MODELS\nclass Shelf\n  def tier = type.slug\nend"), ("b.rb", "account.type.slug")]) == ""
+        // The shortcut itself passes by nothing.
+        assert passed([("a.rb", account("def tier = type.slug")[0].1.clone())]) == ""
+    }
+}
+
+test "ruby: only code that reads could use a shortcut" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for code in ["account.type.slug = 1", "account.type.slug ||= 1", "account.type.slug += 1"] {
+            for body in ["def tier = type.slug", "delegate :slug, to: :type"] { assert passed([("a.rb", account(body.clone())[0].1.clone()), ("b.rb", code.clone())]) == "" }
+        }
+        for code in ["account.type.slug(:long)", "account.type.slug { 1 }", "account.type.slug do\nend", "account.type.slug 1", "account.type.slug x", "account.type.slug 'a'"] {
+            assert passed([("a.rb", account("def tier = type.slug")[0].1.clone()), ("b.rb", code.clone())]) == ""
+            // `delegate` hands on what it is given.
+            assert passed([("a.rb", account("delegate :slug, to: :type")[0].1.clone()), ("b.rb", code.clone())]) == "account.type.slug, account.slug: b.rb:1"
+        }
+        for code in ["account.type.slug()", "x if account.type.slug and y", "x if account.type.slug or y", "if account.type.slug then 1 end", "account.type.slug rescue 1", "account.type.slug in 1", "account.type.slug if x", "account.type.slug == 1", "a[account.type.slug] = 1", "\"#{account.type.slug} a\"", "case account.type.slug when 1 then 2 end", "{ account.type.slug => 1 }", "account.type.slug - 1", "account.type.slug[0]"] {
+            assert passed([("a.rb", account("def tier = type.slug")[0].1.clone()), ("b.rb", code.clone())]) == "account.type.slug, account.tier: b.rb:1"
+        }
+        // What is set is behind it, and it is read.
+        assert passed([("a.rb", account("def tier = type.slug")[0].1.clone()), ("b.rb", "account.type.slug.first.other = 1")]) == "account.type.slug, account.tier: b.rb:1"
+        // The part before it is still read.
+        assert passed([("a.rb", "$MODELS\nclass Shelf\n  has_one :account\n  def type = account.type\nend"), ("b.rb", "shelf.account.type.slug = 1")]) == "shelf.account.type, shelf.type: b.rb:1"
+    }
+}
+
+test "ruby: a shortcut from what the class includes or builds on" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert passed([("a.rb", "$MODELS\nclass Account < Base\nend\nclass Base\n  def tier = type.slug\nend"), ("b.rb", "account.type.slug")]) == "account.type.slug, account.tier: b.rb:1"
+        assert passed([("a.rb", "$MODELS\nclass Account\n  include Tiers\nend\nmodule Account::Tiers\n  def tier = type.slug\nend\nmodule Shelf::Tiers\n  def level = type.slug\nend"), ("b.rb", "account.type.slug")]) == "account.type.slug, account.tier: b.rb:1"
+        assert passed([("a.rb", "$MODELS\nclass Account < ::Base\nend\nclass Base\n  def tier = type.slug\nend"), ("b.rb", "account.type.slug")]) == "account.type.slug, account.tier: b.rb:1"
+        // The parent is looked up in the names around the class.
+        assert passed([("a.rb", "class Type\n  field :slug\nend\nmodule Ledger\n  class Base\n    has_one :type\n    def tier = type.slug\n  end\n  class Account < Base\n  end\nend"), ("b.rb", "account.type.slug")]) == "account.type.slug, account.tier: b.rb:1"
+        // Of two modules, the last one included counts.
+        let modules = "module Early\n  def tier = type.slug\nend\nmodule Late\n  def tier = 1\nend"
+        assert passed([("a.rb", "$MODELS\nclass Account\n  include Early\n  include Late\nend\n$modules"), ("b.rb", "account.type.slug")]) == ""
+        assert passed([("a.rb", "$MODELS\nclass Account\n  include Late\n  include Early\nend\n$modules"), ("b.rb", "account.type.slug")]) == "account.type.slug, account.tier: b.rb:1"
+        // `account` is the one without a module around it, if there are two.
+        assert passed([("a.rb", "$MODELS\nmodule Ledger\n  class Account\n    def tier = type.slug\n  end\nend"), ("b.rb", "account.type.slug")]) == ""
+        assert passed([("a.rb", "class Type\n  field :slug\nend\nmodule Ledger\n  class Account\n    has_one :type\n    def tier = type.slug\n  end\nend"), ("b.rb", "account.type.slug")]) == "account.type.slug, account.tier: b.rb:1"
+        // The class sets the method anew.
+        assert passed([("a.rb", "$MODELS\nclass Account < Base\n  def tier = 1\nend\nclass Base\n  def tier = type.slug\nend"), ("b.rb", "account.type.slug")]) == ""
+        for body in ["attr_reader :tier", "field :tier", "belongs_to :tier"] { assert passed([("a.rb", "$MODELS\nclass Account < Base\n  $body\nend\nclass Base\n  def tier = type.slug\nend"), ("b.rb", "account.type.slug")]) == "" }
+        // What it includes goes before what it builds on.
+        assert passed([("a.rb", "$MODELS\nclass Account < Base\n  include Tiers\nend\nclass Base\n  def tier = type.slug\nend\nmodule Tiers\n  def tier = 1\nend"), ("b.rb", "account.type.slug")]) == ""
+        assert passed([("a.rb", "$MODELS\nclass Account < Base\n  include Tiers\nend\nclass Base\n  def tier = 1\nend\nmodule Tiers\n  def tier = type.slug\nend"), ("b.rb", "account.type.slug")]) == "account.type.slug, account.tier: b.rb:1"
+    }
+}
+
+test "ruby: the longest path with a shortcut counts" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert passed([("a.rb", "$MODELS\nclass Shelf\n  has_one :account\n  def type = account.type\n  def tier = account.type.slug\nend"), ("b.rb", "shelf.account.type.slug\nshelf.account.type.paid")]) == "shelf.account.type, shelf.type: b.rb:2; shelf.account.type.slug, shelf.tier: b.rb:1"
+        // What it covers is not looked at again.
+        assert passed([("a.rb", "class Account\n  has_one :type\n  def tier = type.slug\nend\nclass Type\n  has_one :slug\n  def label = slug.mark\nend\nclass Slug\n  field :mark\nend"), ("b.rb", "account.type.slug.mark")]) == "account.type.slug, account.tier: b.rb:1"
+    }
+}
+
+test "ruby: the shortcut that most places pass by comes first" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert passed([("a.rb", account("def tier = type.slug\n  def level = type.paid")[0].1.clone()), ("b.rb", "account.type.paid\naccount.type.slug\naccount.type.slug")]) == "account.type.slug, account.tier: b.rb:2 b.rb:3; account.type.paid, account.level: b.rb:1"
+    }
+}
+
+/// `n` files that read the account's type.
+fn readers(n: u64, line: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("a.rb", "$MODELS\nclass Account\n  def tier = type.slug\nend")]
+    for i in 0..n { out.push(("r$i.rb", line.clone())) }
+    out
+}
+
+fn with(move files: Vec<(str, str)>, path: str, text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (p, t) in move files { if p != path { out.push((move p, move t)) } }
+    if text.len() > 0 { out.push((path.clone(), text.clone())) }
+    out
+}
+
+test "since: a new place that passes by a shortcut" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let told = "spells out account.type.slug, which account.tier does (a.rb)"
+        assert change(readers(2, "account.type.slug"), with(readers(2, "account.type.slug"), "n.rb", "x\naccount.type.slug")) == "n.rb:2 $told"
+        assert change(readers(2, "account.type.slug"), with(readers(2, "account.type.slug"), "r0.rb", "account.type.slug\nx = account.type.slug")) == "r0.rb:2 $told"
+        // The new shortcut leaves old places as they are.
+        assert change([("a.rb", MODELS), ("b.rb", "account.type.slug")], account("def tier = type.slug")) == ""
+    }
+}
+
+test "since: the line that is told is the new one" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let told = "spells out account.type.slug, which account.tier does (a.rb)"
+        // The same text further down, further up, and next to an old line of another file that was only renamed.
+        assert change(readers(1, "x = account.type.slug\na\nb"), with(readers(1, ""), "r0.rb", "x = account.type.slug\na\nb\nc\nx = account.type.slug\nd")) == "r0.rb:5 $told"
+        assert change(readers(1, "a\nx = account.type.slug\nb"), with(readers(1, ""), "r0.rb", "c\nx = account.type.slug\nd\na\nx = account.type.slug\nb")) == "r0.rb:2 $told"
+        assert change(with(with(readers(0, ""), "b.rb", "p account.type.slug"), "c.rb", "p account.type.slug"), with(with(readers(0, ""), "b.rb", "q account.type.slug"), "d.rb", "p account.type.slug\np account.type.slug")) == "b.rb:1 $told"
+        // Of two changed lines, the one in a file that has more now.
+        assert change(with(readers(0, ""), "b.rb", "p account.type.slug"), with(with(readers(0, ""), "b.rb", "q account.type.slug"), "c.rb", "r account.type.slug")) == "c.rb:1 $told"
+        // A line that is only indented is an old one.
+        assert change(with(readers(0, ""), "b.rb", "p account.type.slug"), with(readers(0, ""), "b.rb", "if x\n  p account.type.slug\nend\nq account.type.slug")) == "b.rb:4 $told"
+    }
+}
+
+test "since: moved and changed code is no news" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let old = readers(2, "account.type.slug")
+        assert change(readers(2, "account.type.slug"), move old) == ""
+        assert change(with(readers(1, "account.type.slug"), "b.rb", "account.type.slug"), with(readers(1, "account.type.slug"), "c.rb", "x\n\naccount.type.slug")) == ""
+        assert change(readers(1, "account.type.slug"), readers(1, "x\ny = account.type.slug if z")) == ""
+        // Renamed, while another file gets a new one: only that is told.
+        assert change(with(readers(1, "account.type.slug"), "b.rb", "p account.type.slug"), with(with(readers(1, "account.type.slug"), "c.rb", "p account.type.slug"), "z.rb", "q account.type.slug")) == "z.rb:1 spells out account.type.slug, which account.tier does (a.rb)"
+    }
+}
+
+test "since: something new behind an object that many reach through" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert change(readers(12, "account.type.slug"), with(readers(12, "account.type.slug"), "n.rb", "x\naccount.type.paid")) == "n.rb:2 first to use paid behind account.type, which 12 files already reach through"
+        // Set, not read, and in the web what Ruby has read before.
+        assert change(readers(12, "account.type.slug"), with(readers(12, "account.type.slug"), "n.rb", "account.type.paid = 1")) == "n.rb:1 first to use paid behind account.type, which 12 files already reach through"
+        assert change(with(readers(12, "account.type.slug"), "z.ts", "$TYPES\naccount.type.paid"), with(with(readers(12, "account.type.slug"), "z.ts", "$TYPES\naccount.type.paid"), "n.rb", "account.type.paid")) == "n.rb:1 first to use paid behind account.type, which 12 files already reach through"
+        // `paid?` is `paid` by another name.
+        assert change(with(readers(12, "account.type.slug"), "m.rb", "account.type.paid"), with(with(readers(12, "account.type.slug"), "m.rb", "account.type.paid"), "n.rb", "account.type.paid?")) == ""
+        // Nobody here declares it.
+        assert change(readers(12, "account.type.slug"), with(readers(12, "account.type.slug"), "n.rb", "account.type.other")) == ""
+        // Few do so far: ten files are many, nine are not.
+        assert change(readers(10, "account.type.slug"), with(readers(10, "account.type.slug"), "n.rb", "account.type.paid")) == "n.rb:1 first to use paid behind account.type, which 10 files already reach through"
+        assert change(readers(9, "account.type.slug"), with(readers(9, "account.type.slug"), "n.rb", "account.type.paid")) == ""
+        // Read before, elsewhere.
+        assert change(with(readers(12, "account.type.slug"), "m.rb", "account.type.paid"), with(readers(12, "account.type.slug"), "n.rb", "account.type.paid")) == ""
+        // Told once.
+        assert change(readers(12, "account.type.slug"), with(readers(12, "account.type.slug"), "n.rb", "account.type.paid\naccount.type.paid")) == "n.rb:1 first to use paid behind account.type, which 12 files already reach through"
+    }
+}
+
+test "ruby: a block at the start of a file" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for code in ["configure do\n  def a = b.c\nend", "a.b do\n  def a = b.c\nend", "(a).b do\n  delegate :a, to: :b\nend", "a b, c do\n  private :a\n  def a = b.c\nend"] { assert objects([("a.rb", MODELS), ("b.rb", code.clone())]) == "" }
+    }
+}
+
+test "a very long chain takes no time" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let long: Vec<str> = []
+        for i in 0..3000u64 { long.push("type\n  .slug") }
+        assert passed([("a.rb", account("def tier = type.slug")[0].1.clone()), ("b.rb", "account.${std.text.join(long, ".")}")]) == "account.type.slug, account.tier: b.rb:1"
+    }
+}
+
+test "files that end in the middle are still read" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for code in ["account.type.", "account.", "account&.", "class A\n  delegate", "class A\n  delegate :a, to:", "class A\n  def_delegators", "class A\n  def_delegator :a, :b", "class A\n  def b = c.", "class A\n  private", "class A\n  private def", "def", "t.", "."] {
+            assert objects([("a.rb", MODELS), ("b.rb", code.clone()), ("c.ts", code.clone()), ("db/schema.rb", code.clone())]) == ""
+        }
+        for code in ["import", "import {", "import { a as", "const a = require(", "interface A {", "a.b!", "a.b?.", "`$${a.b."] { assert objects([("a.ts", TYPES), ("b.ts", code.clone())]) == "" }
+    }
+}
+
+test "paths is a command, with a report that machines read" {
+    assert bflog.parse(["paths", "--since", "main", "a"]) is .Some(_)
+    assert bflog.parse(["paths", "deps"]) is .None && bflog.parse(["paths", "--rules", "a"]) is .None
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let out = std.bytes.Bytes.new()
+        bflog.paths_json(mut out, survey(account("def tier = type.slug")))
+        assert out.to_str()? == "{\"version\":\"bflog/1\",\"files\":2,\"skipped\":[],\"objects\":[{\"object\":\"account.type\",\"language\":\"Ruby\",\"files\":1,\"things\":[{\"name\":\"slug\",\"places\":1}],\"locations\":[{\"path\":\"b.rb\",\"line\":1}]}],\"shortcuts\":[{\"spelledOut\":\"account.type.slug\",\"shortcut\":\"account.tier\",\"path\":\"a.rb\",\"line\":19,\"locations\":[{\"path\":\"b.rb\",\"line\":1}]}]}\n"
+    }
+}

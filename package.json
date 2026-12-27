@@ -1,0 +1,26 @@
+{
+  "name": "repo-lens",
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mts",
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mts",
+    "audit": "node scripts/audit.mts",
+    "history": "node scripts/history.mts"
+  },
+  "dependencies": {
+    "@coldtea/pr-lens-renderer": "0.6.3",
+    "@coldtea/pr-lens-schema": "0.10.0",
+    "@pierre/diffs": "1.7.3",
+    "typescript": "5.9.3"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.56.1",
+    "@types/node": "22.18.0"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,451 @@
+/// How the files of a repository depend on each other: links against the usual direction, knots, and hubs.
+/// What counts as against the direction, and what is listed for a change, is modeled in `.agents/specs/2026-12-25-bflog-deps.qnt`.
+namespace bflog.deps
+
+const NONE: u64 = bflog.params.NONE
+
+/// The file `from` uses the file `to`, first on `line`. `types` is set if it only takes types.
+pub struct Link { pub from: u64, pub to: u64, pub line: u64, pub types: bool }
+
+/// Files without tests, and one link for each pair. `unclear` counts uses that may mean one of several files. `lines` has a hash for each different line of a file, to find it again after a move.
+pub struct Graph { pub files: Vec<str>, pub lines: Vec<Vec<u64>>, pub links: Vec<Link>, pub unclear: u64, pub skipped: Vec<str> }
+
+/// The layers of a settings file, the top one first. A layer may use those below it.
+pub struct Rules { pub layers: Vec<Vec<str>> }
+
+/// A settings file that cannot be followed: it names a folder twice.
+pub enum Unclear { Twice { folder: str } }
+
+/// The links from one folder to another that go against the direction, and how many go the other way. `ruled` is set if the settings say so.
+pub struct Pair { pub from: str, pub to: str, pub links: Vec<u64>, pub other: u64, pub ruled: bool }
+
+/// Files that all lead to each other. `circle` is a short way round, as links. Without the file `key` the largest knot left has `left` files.
+pub struct Knot { pub files: Vec<u64>, pub circle: Vec<u64>, pub key: u64, pub left: u64 }
+
+/// A file that others use and that uses others.
+pub struct Hub { pub file: u64, pub users: u64, pub uses: u64 }
+
+@derive(Copy, Eq)
+pub enum Cause { Turned, Closing }
+
+/// A link that a change added.
+pub struct News { pub cause: Cause, pub path: str, pub line: u64, pub text: str }
+
+/// A direction is usual if this many links have it, and at least nine in ten.
+const LEAST: u64 = 5
+const TIMES: u64 = 9
+
+fn is_ruby(s: bflog.Source) -> bool { s.lang.tongue == bflog.lex.RUBY }
+
+pub fn read(files: bflog.Files) -> Graph needs { std.tasks.Tasks } {
+    let out = Graph { files: [], lines: [], links: [], unclear: 0, skipped: bflog.unread(files) }
+    // Tests can be imported too, so all web files are known, but only links without tests are kept.
+    let web: Vec<u64> = []
+    let ruby: Vec<u64> = []
+    let paths: Vec<str> = []
+    let targets: Vec<(str, u64)> = []
+    let number: Vec<u64> = []
+    for s in files.scored {
+        paths.push(s.path.clone())
+        let kept = bflog.is_ours(s.path)
+        number.push(if kept { out.files.len() } else { NONE })
+        if s.lang.web() { targets.push((s.path.clone(), s.id)) }
+        if !kept { continue }
+        out.files.push(s.path.clone())
+        out.lines.push(lines_of(s.text))
+        if is_ruby(s) { ruby.push(s.id) } else { web.push(s.id) }
+    }
+    let places = bflog.deps_web.places(targets.view_of(), files.others.view_of())
+    let imports = std.tasks.par_map_dynamic(web.view_of(), 8, { id => bflog.deps_web.read(files.scored[id].text, files.scored[id].lang) })
+    let at: Map<u64, u64> = Map.new()
+    for f in 0..web.len() {
+        for x in imports[f] {
+            match bflog.deps_web.meaning(places, paths.view_of(), paths[web[f]], x.path) {
+                .File { id } => { if number[id] != NONE { link(mut out, mut at, number[web[f]], number[id], x.line, x.types) } },
+                .Several => { out.unclear += 1 },
+                .Nothing => {},
+            }
+        }
+    }
+    let parts = std.tasks.par_map_dynamic(ruby.view_of(), 8, { id => bflog.deps_ruby.read(files.scored[id].text, files.scored[id].lang) })
+    let gems: Map<str, bool> = Map.new()
+    for o in files.others { if o.path == "Gemfile.lock" || o.path.ends_with("/Gemfile.lock") { bflog.deps_ruby.gems(o.text, mut gems) } }
+    let (found, open) = bflog.deps_ruby.links(ruby.view_of(), paths.view_of(), parts.view_of(), gems)
+    for (from, to, line) in found { link(mut out, mut at, number[from], number[to], line, false) }
+    out.unclear += open
+    out
+}
+
+fn lines_of(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Map<u64, bool> = Map.new()
+    for line in text.lines() {
+        let plain = line.trim()
+        if plain.len() == 0 { continue }
+        let h = bflog.lex.hash(plain)
+        if seen.lookup(h) is .None { seen.insert(h, true); out.push(h) }
+    }
+    out
+}
+
+/// Keeps the first line for each pair of files, or the first that takes more than types.
+fn link(mut g: Graph, mut at: Map<u64, u64>, from: u64, to: u64, line: u64, types: bool) {
+    if from == to { return }
+    let key = from * g.files.len() + to
+    if at.lookup(key) is .Some(i) { if g.links[i].types && !types { g.links[i] = Link { from, to, line, types } }; return }
+    at.insert(key, g.links.len())
+    g.links.push(Link { from, to, line, types })
+}
+
+pub fn rules(text: str) -> Rules fails { Unclear } {
+    let out = Rules { layers: [] }
+    let seen: Map<str, bool> = Map.new()
+    for line in text.lines() {
+        let layer: Vec<str> = []
+        for word in line.replace("\t", " ").replace("\r", "").split(" ") {
+            if word.starts_with("#") { break }
+            // `a/b` for `./a/b/` and `/a/b`
+            let folder = bflog.paths.join("", word)
+            if folder.len() == 0 { continue }
+            if seen.lookup(folder) is .Some(_) { fail Unclear.Twice { folder } }
+            seen.insert(folder.clone(), true)
+            layer.push(move folder)
+        }
+        if layer.len() > 0 { out.layers.push(move layer) }
+    }
+    out
+}
+
+/// The folders in the rules that hold no code, most likely because of a typing mistake.
+pub fn unknown(g: Graph, r: Rules) -> Vec<str> {
+    let out: Vec<str> = []
+    for layer in r.layers { for folder in layer {
+        let some = false
+        for f in g.files { if f.starts_with("$folder/") { some = true; break } }
+        if !some { out.push(folder.clone()) }
+    } }
+    out
+}
+
+/// The nearest folder around the file that the rules name, and its layer.
+fn layer_of(r: Rules, path: str) -> (str, u64) {
+    let out = ("", NONE)
+    for i in 0..r.layers.len() { for folder in r.layers[i] { if folder.len() > out.0.len() && path.starts_with("$folder/") { out = (folder.clone(), i) } } }
+    out
+}
+
+/// The end of the part of a path that starts at `from`.
+fn part_end(path: str, from: u64) -> u64 { let i = from; while i < path.len() && path.byte(i) != '/' { i += 1 }; i }
+
+/// The neighbouring folders of two files, where their paths part. A file next to a folder is in none.
+fn sides(a: str, b: str) -> Option<(str, str)> {
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a.byte(i) == b.byte(i) { i += 1; if a.byte(i - 1) == '/' { at = i } }
+    let (x, y) = (part_end(a, at), part_end(b, at))
+    if x == a.len() || y == b.len() { return .None }
+    .Some((a[0..x].clone(), b[0..y].clone()))
+}
+
+/// The folders that a link between two files counts for. `ruled` is set if the rules name both, and `up` if they put the second above the first.
+struct Side { from: str, to: str, ruled: bool, up: bool }
+
+fn side(r: Rules, a: str, b: str) -> Option<Side> {
+    let (x, own) = layer_of(r, a)
+    let (y, above) = layer_of(r, b)
+    if own != NONE && above != NONE && x != y { return .Some(Side { from: move x, to: move y, ruled: true, up: own > above }) }
+    let .Some((from, to)) = sides(a, b) else { return .None }
+    .Some(Side { from: move from, to: move to, ruled: false, up: false })
+}
+
+/// The pairs of folders with links against the direction. Those of the rules come first, then the clearest.
+pub fn against(g: Graph, r: Rules) -> Vec<Pair> {
+    let all: Vec<Pair> = []
+    let at: Map<str, u64> = Map.new()
+    for i in 0..g.links.len() {
+        let l: view Link = g.links[i]
+        let .Some(s) = side(r, g.files[l.from], g.files[l.to]) else { continue }
+        let key = "${if s.ruled { "rule" } else { "" }}\n${s.from}\n${s.to}"
+        let n = at.lookup(key) ?? all.len()
+        if n == all.len() { at.insert(move key, n); all.push(Pair { from: s.from.clone(), to: s.to.clone(), links: [], other: 0, ruled: s.up }) }
+        all[n].links.push(i)
+    }
+    let out: Vec<Pair> = []
+    for p in all {
+        let ruled = at.lookup("rule\n${p.from}\n${p.to}") is .Some(_) && layer_named(r, p.from) != NONE && layer_named(r, p.to) != NONE
+        let other = if at.lookup("${if ruled { "rule" } else { "" }}\n${p.to}\n${p.from}") is .Some(n) { all[n].links.len() } else { 0 }
+        if if ruled { p.ruled } else { other >= LEAST && other >= p.links.len() * TIMES } { out.push(Pair { from: p.from.clone(), to: p.to.clone(), links: p.links.clone(), other, ruled }) }
+    }
+    out.sort_by(|a: Pair, b: Pair| -> std.Ordering {
+        if a.ruled != b.ruled { return if a.ruled { .Less } else { .Greater } }
+        let (x, y) = (a.links.len() * std.num.max(b.other, 1), b.links.len() * std.num.max(a.other, 1))
+        if x != y { return x.cmp(y) }
+        if a.from != b.from { a.from.cmp(b.from) } else { a.to.cmp(b.to) }
+    })
+    out
+}
+
+fn layer_named(r: Rules, folder: str) -> u64 { for i in 0..r.layers.len() { if bflog.lex.one_of(r.layers[i].view_of(), folder) { return i } }; NONE }
+
+/// The files that each file uses when it runs, one after another: those of `f` are `to[from[f]..from[f + 1]]`, by the links `by`.
+struct Net { from: Vec<u64>, to: Vec<u64>, by: Vec<u64> }
+
+fn net(g: Graph) -> Net {
+    let n = g.files.len()
+    let from: Vec<u64> = Vec.filled<u64>(n + 1, 0)
+    for l in g.links { if !l.types { from[l.from + 1] += 1 } }
+    for f in 0..n { from[f + 1] += from[f] }
+    let next = from.clone()
+    let to: Vec<u64> = Vec.filled<u64>(from[n], 0)
+    let by: Vec<u64> = Vec.filled<u64>(from[n], 0)
+    for i in 0..g.links.len() { let l: view Link = g.links[i]; if !l.types { to[next[l.from]] = l.to; by[next[l.from]] = i; next[l.from] += 1 } }
+    Net { from: move from, to: move to, by: move by }
+}
+
+/// The number of the knot that each of `files` is in, by Tarjan's method. A knot has a higher number than those it leads to. The file `gone` is left out, and so is all that is not in `files`.
+fn tied(n: Net, files: [u64], gone: u64) -> (Vec<u64>, u64) {
+    let count = n.from.len() - 1
+    let knot: Vec<u64> = Vec.filled<u64>(count, NONE)
+    let order: Vec<u64> = Vec.filled<u64>(count, NONE)
+    let low: Vec<u64> = Vec.filled<u64>(count, NONE)
+    let among: Vec<bool> = Vec.filled<bool>(count, false)
+    for f in files { among[f] = f != gone }
+    let open: Vec<u64> = []
+    let work: Vec<(u64, u64)> = []
+    let next: u64 = 0
+    let knots: u64 = 0
+    for root in files {
+        if !among[root] || order[root] != NONE { continue }
+        order[root] = next; low[root] = next; next += 1
+        open.push(root)
+        work.push((root, n.from[root]))
+        while work.len() > 0 {
+            let (f, e) = work[work.len() - 1]
+            if e < n.from[f + 1] {
+                work[work.len() - 1] = (f, e + 1)
+                let t = n.to[e]
+                if !among[t] { continue }
+                if order[t] == NONE {
+                    order[t] = next; low[t] = next; next += 1
+                    open.push(t)
+                    work.push((t, n.from[t]))
+                } else if knot[t] == NONE { low[f] = std.num.min(low[f], order[t]) }
+                continue
+            }
+            work.truncate(work.len() - 1)
+            if work.len() > 0 { let above = work[work.len() - 1].0; low[above] = std.num.min(low[above], low[f]) }
+            if low[f] != order[f] { continue }
+            while true {
+                let t = open.pop() ?? f
+                knot[t] = knots
+                if t == f { break }
+            }
+            knots += 1
+        }
+    }
+    (move knot, knots)
+}
+
+fn all_of(g: Graph) -> Vec<u64> { let out: Vec<u64> = []; for f in 0..g.files.len() { out.push(f) }; out }
+
+/// The shortest way from `a` to `b`, as links.
+fn way(g: Graph, n: Net, a: u64, b: u64) -> Vec<u64> {
+    let came: Vec<u64> = Vec.filled<u64>(g.files.len(), NONE)
+    let todo: Vec<u64> = [a]
+    let i: u64 = 0
+    while i < todo.len() && came[b] == NONE {
+        for e in n.from[todo[i]]..n.from[todo[i] + 1] { if came[n.to[e]] == NONE { came[n.to[e]] = n.by[e]; todo.push(n.to[e]) } }
+        i += 1
+    }
+    let back: Vec<u64> = []
+    let f = b
+    while came[f] != NONE && back.len() < g.files.len() { back.push(came[f]); f = g.links[came[f]].from; if f == a { break } }
+    let out: Vec<u64> = []
+    for k in 0..back.len() { out.push(back[back.len() - 1 - k]) }
+    out
+}
+
+/// The files along some links: `a.rb:3 -> b.rb:7 -> a.rb`.
+pub fn told(g: Graph, links: [u64]) -> str {
+    let out = ""
+    for i in links { out = "$out${g.files[g.links[i].from]}:${g.links[i].line} -> " }
+    if links.len > 0 { "$out${g.files[g.links[links[links.len - 1]].to]}" } else { out }
+}
+
+/// How many files of a knot are tried as the one that holds it together.
+const TRIED: u64 = 20
+
+pub fn knots(g: Graph) -> Vec<Knot> {
+    let n = net(g)
+    let (knot, count) = tied(n, all_of(g).view_of(), NONE)
+    let groups: Vec<Vec<u64>> = []
+    for _ in 0..count { groups.push([]) }
+    for f in 0..g.files.len() { groups[knot[f]].push(f) }
+    let out: Vec<Knot> = []
+    for files in move groups {
+        if files.len() < 2 { continue }
+        let users: Map<u64, u64> = Map.new()
+        for f in files { for e in n.from[f]..n.from[f + 1] { if knot[n.to[e]] == knot[f] { users.insert(n.to[e], (users.lookup(n.to[e]) ?? 0) + 1) } } }
+        let weights: Vec<(u64, u64)> = []
+        for f in files {
+            let uses: u64 = 0
+            for e in n.from[f]..n.from[f + 1] { if knot[n.to[e]] == knot[f] { uses += 1 } }
+            weights.push((uses * (users.lookup(f) ?? 0), f))
+        }
+        weights.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } })
+        let key = NONE
+        let left = files.len()
+        if files.len() > 2 {
+            for i in 0..std.num.min(TRIED, weights.len()) {
+                let (parts, many) = tied(n, files.view_of(), weights[i].1)
+                let sizes: Vec<u64> = Vec.filled<u64>(many, 0)
+                let largest: u64 = 0
+                for f in files { if parts[f] != NONE { sizes[parts[f]] += 1; largest = std.num.max(largest, sizes[parts[f]]) } }
+                if largest < left { left = largest; key = weights[i].1 }
+            }
+        }
+        let start = if key == NONE { weights[0].1 } else { key }
+        out.push(Knot { circle: way(g, n, start, start), files: move files, key, left })
+    }
+    out.sort_by(|a: Knot, b: Knot| -> std.Ordering { if a.files.len() != b.files.len() { b.files.len().cmp(a.files.len()) } else { a.files[0].cmp(b.files[0]) } })
+    out
+}
+
+/// How much of the other files a file leads to on average, directly or through others, in percent.
+pub fn spread(g: Graph) -> u64 {
+    let n = net(g)
+    let count = g.files.len()
+    if count < 2 { return 0 }
+    let (knot, knots) = tied(n, all_of(g).view_of(), NONE)
+    let members: Vec<Vec<u64>> = []
+    for _ in 0..knots { members.push([]) }
+    for f in 0..count { members[knot[f]].push(f) }
+    // One bit for each file that a knot leads to. Those it leads to come before it.
+    let words = (count + 63) / 64
+    let bits: Vec<u64> = Vec.filled<u64>(knots * words, 0)
+    let total: u64 = 0
+    for k in 0..knots {
+        for f in members[k] {
+            bits[k * words + f / 64] |= 1u64 << (f % 64)
+            for e in n.from[f]..n.from[f + 1] {
+                let to = knot[n.to[e]]
+                if to != k { for w in 0..words { bits[k * words + w] |= bits[to * words + w] } }
+            }
+        }
+        let reached: u64 = 0
+        for w in 0..words { let x = bits[k * words + w]; while x != 0 { x &= x - 1; reached += 1 } }
+        total += (reached - 1) * members[k].len()
+    }
+    let most = count * (count - 1)
+    (total * 100 + most / 2) / most
+}
+
+/// The files that many use and that use many, the largest product first.
+pub fn hubs(g: Graph) -> Vec<Hub> {
+    let all: Vec<Hub> = []
+    for f in 0..g.files.len() { all.push(Hub { file: f, users: 0, uses: 0 }) }
+    for l in g.links { all[l.from].uses += 1; all[l.to].users += 1 }
+    let out: Vec<Hub> = []
+    for h in move all { if h.users > 0 && h.uses > 0 { out.push(move h) } }
+    out.sort_by(|a: Hub, b: Hub| -> std.Ordering { let (x, y) = (a.users * a.uses, b.users * b.uses); if x != y { y.cmp(x) } else { a.file.cmp(b.file) } })
+    out
+}
+
+/// The file name without its ending.
+fn stem(path: str) -> str { let (_, name) = bflog.paths.cut(path); bflog.paths.bare(name) }
+
+/// A line that more files than this have tells nothing about where one of them went.
+const COMMON: u64 = 50
+
+/// The file of `before` that each file of `after` was. A file that is new was one that is gone if at least half of the lines are the same, as in Git, or else if no other file has its name.
+fn origins(before: Graph, after: Graph) -> Vec<u64> {
+    let was: Map<str, u64> = Map.new()
+    for f in 0..before.files.len() { was.insert(before.files[f].clone(), f) }
+    let now: Map<str, bool> = Map.new()
+    for p in after.files { now.insert(p.clone(), true) }
+    let out: Vec<u64> = []
+    for p in after.files { out.push(was.lookup(p) ?? NONE) }
+    let gone: Vec<u64> = []
+    let holders: Map<u64, Vec<u64>> = Map.new()
+    for f in 0..before.files.len() {
+        if now.lookup(before.files[f]) is .Some(_) { continue }
+        gone.push(f)
+        for h in before.lines[f] { let list: Vec<u64> = holders.remove(h) ?? []; list.push(f); holders.insert(h, move list) }
+    }
+    // How alike each pair is, in percent. The same name decides between equals.
+    let pairs: Vec<(u64, u64, u64)> = []
+    for f in 0..after.files.len() {
+        if out[f] != NONE { continue }
+        let same: Map<u64, u64> = Map.new()
+        let some: Vec<u64> = []
+        for h in after.lines[f] {
+            if holders.lookup(h) is .Some(list) {
+                if list.len() > COMMON { continue }
+                for g in list { let n = same.lookup(g) ?? 0; if n == 0 { some.push(g) }; same.insert(g, n + 1) }
+            }
+        }
+        for g in some {
+            let alike = (same.lookup(g) ?? 0) * 100 / std.num.max(before.lines[g].len(), after.lines[f].len())
+            if alike >= 50 { pairs.push((alike * 2 + (if stem(before.files[g]) == stem(after.files[f]) { 1u64 } else { 0u64 }), g, f)) }
+        }
+    }
+    pairs.sort_by(|a: (u64, u64, u64), b: (u64, u64, u64)| -> std.Ordering { if a.0 != b.0 { b.0.cmp(a.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } })
+    let taken: Map<u64, bool> = Map.new()
+    for (_, g, f) in pairs { if out[f] == NONE && taken.lookup(g) is .None { out[f] = g; taken.insert(g, true) } }
+    let left: Map<str, u64> = Map.new()
+    for g in gone { if taken.lookup(g) is .None { let name = stem(before.files[g]); let only = if left.lookup(name) is .Some(_) { NONE } else { g }; left.insert(move name, only) } }
+    let new: Map<str, u64> = Map.new()
+    for f in 0..after.files.len() { if out[f] == NONE { let name = stem(after.files[f]); let n = (new.lookup(name) ?? 0) + 1; new.insert(move name, n) } }
+    for f in 0..after.files.len() { if out[f] == NONE { let name = stem(after.files[f]); if new.lookup(name) is .Some(1) { out[f] = left.lookup(name) ?? NONE } } }
+    out
+}
+
+/// What the link between two files was: 0 for none.
+fn was(old: Map<u64, u64>, size: u64, from: u64, to: u64) -> u64 { if from == NONE || to == NONE { 0 } else { old.lookup(from * size + to) ?? 0 } }
+
+/// The links that a change added against the direction, and one for each circle that it closed.
+pub fn compare(before: Graph, after: Graph, r: Rules) -> Vec<News> {
+    let origin = origins(before, after)
+    // What each old link was: `1`, or `2` if it took only types.
+    let old: Map<u64, u64> = Map.new()
+    let size = before.files.len()
+    for l in before.links { old.insert(l.from * size + l.to, if l.types { 2 } else { 1 }) }
+    let out: Vec<News> = []
+    let turned: Map<u64, bool> = Map.new()
+    for p in against(before, r) { for i in p.links { turned.insert(before.links[i].from * size + before.links[i].to, true) } }
+    for p in against(after, r) {
+        let fresh: Vec<u64> = []
+        for i in p.links {
+            let l: view Link = after.links[i]
+            let (from, to) = (origin[l.from], origin[l.to])
+            if was(old, size, from, to) != 0 {
+                // An old link is news only if a file moved to where it runs against the direction.
+                let stayed = if side(r, before.files[from], before.files[to]) is .Some(s) { s.from == p.from && s.to == p.to } else { false }
+                if stayed || turned.lookup(from * size + to) is .Some(_) { continue }
+            }
+            fresh.push(i)
+        }
+        let same = p.links.len() - fresh.len()
+        for i in fresh {
+            let l: view Link = after.links[i]
+            let text = "${p.from} uses ${p.to} here (${after.files[l.to]})${if p.ruled { ", which the rules put above it." } else { ". ${p.other} links go the other way, and ${if same > 0 { "$same" } else { "none" }} did this before." }}"
+            out.push(News { cause: .Turned, path: after.files[l.from].clone(), line: l.line, text: move text })
+        }
+    }
+    let n = net(after)
+    let (knot, _) = tied(n, all_of(after).view_of(), NONE)
+    let (past, _) = tied(net(before), all_of(before).view_of(), NONE)
+    let told_of: Map<u64, bool> = Map.new()
+    for l in after.links {
+        if l.types || knot[l.from] != knot[l.to] { continue }
+        let (from, to) = (origin[l.from], origin[l.to])
+        if was(old, size, from, to) == 1 || (from != NONE && to != NONE && past[from] == past[to]) { continue }
+        if told_of.lookup(knot[l.from]) is .Some(_) { continue }
+        told_of.insert(knot[l.from], true)
+        let text = "This link closes a circle: ${after.files[l.from]} -> ${after.files[l.to]}"
+        for i in way(after, n, l.to, l.from) { text = "$text -> ${after.files[after.links[i].to]}" }
+        out.push(News { cause: .Closing, path: after.files[l.from].clone(), line: l.line, text: move text })
+    }
+    out.sort_by(|a: News, b: News| -> std.Ordering { if a.cause != b.cause { return if a.cause == Cause.Turned { .Less } else { .Greater } }; if a.path != b.path { a.path.cmp(b.path) } else { a.line.cmp(b.line) } })
+    out
+}

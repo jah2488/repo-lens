@@ -1,0 +1,302 @@
+namespace bflog.tests.cohesion
+
+fn survey(move files: Vec<(str, str)>) -> bflog.cohesion.Survey needs { std.tasks.Tasks } {
+    let read: Vec<(str, Option<str>)> = []
+    for (path, text) in move files { read.push((move path, .Some(move text))) }
+    bflog.cohesion.read(bflog.sort_files(move read))
+}
+
+fn listed(u: bflog.cohesion.Unit, ids: [u64]) -> str {
+    let out: Vec<str> = []
+    for i in ids { out.push(u.members[i].name.clone()) }
+    std.text.join(out, " ")
+}
+
+/// Every class and file of functions with its parts, the largest first: `A: a b, c`.
+fn parts(move files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for u in survey(move files).units {
+        let all: Vec<str> = []
+        for p in u.parts { all.push(listed(u, p.view_of())) }
+        out.push("${if u.name.len() > 0 { u.name.clone() } else { u.path.clone() }}${if u.loose && u.name.len() > 0 { "." } else { "" }}: ${std.text.join(all, ", ")}")
+    }
+    std.text.join(out, "; ")
+}
+
+fn ruby(body: str) -> str needs { std.tasks.Tasks } { parts([("a.rb", "class A\n$body\nend\n")]) }
+
+fn web(text: str) -> str needs { std.tasks.Tasks } { parts([("a.ts", text.clone())]) }
+
+fn change(move before: Vec<(str, str)>, move after: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for n in bflog.cohesion.compare(survey(move before), survey(move after)) { out.push("${n.path}:${n.line} ${n.text}") }
+    std.text.join(out, "; ")
+}
+
+test "ruby: what links two methods" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (body, want) in [
+            ("def a = b\ndef b = 1\ndef c = 2", "A: a b, c"),
+            ("def a = self.b\ndef b = 1", "A: a b"),
+            ("def a = b?\ndef b = 1", "A: a b"),
+            ("def a = b(1)\ndef b(x) = x", "A: a b"),
+            ("def a = @x\ndef b = @x", "A: a b"),
+            ("def a; @x = 1; end\ndef b; @x ||= 2; end", "A: a b"),
+            ("field :x\ndef a = x\ndef b = x", "A: a b"),
+            ("field :x\ndef a = x?\ndef b = @x", "A: a b"),
+            ("field :x\ndef a = x_was\ndef b; self.x = 1; end", "A: a b"),
+            ("attr_accessor :x\ndef a = x\ndef b = x", "A: a b"),
+            ("belongs_to :x\ndef a = x.y\ndef b = x_id", "A: a, b"),
+            ("X = 1\ndef a = X\ndef b = X", "A: a b"),
+            // Whatever the class names in its body, a gem's `property` as well as a column.
+            ("property :x, accepts: Y\ndef a = x.y\ndef b = x.z", "A: a b"),
+            ("cattr_accessor :x\ndef a = x\ndef b = x", "A: a b"),
+            ("attr_writer :x\ndef a = @x\ndef b; self.x = 1; end", "A: a b"),
+            ("validates :x, presence: true\ndef a = x\ndef b = x", "A: a b"),
+            ("def a; self.x = 1; end\ndef b = x\ndef c = self.x", "A: a b c"),
+            ("def a = [1].map(&method(:b))\ndef b(x) = x", "A: a b"),
+            ("def a = send(:b)\ndef b = 1", "A: a b"),
+            ("def a = helper(:b)\ndef b = 1", "A: a b"),
+            ("def a = x.helper(1, :b)\ndef b = 1", "A: a b"),
+            ("def a\n  run :b\nend\ndef b = 1", "A: a b"),
+            ("def a\n  run 1, if: :b, 2 => :c\nend\ndef b = 1\ndef c = 1", "A: a b c"),
+            ("def a = run([1, :b], { on: :c })\ndef b = 1\ndef c = 1", "A: a b c"),
+            ("def a = run(*%i[b c])\ndef b = 1\ndef c = 1", "A: a b c"),
+            ("def a = run(x ? :b : :c)\ndef b = 1\ndef c = 1", "A: a b c"),
+            ("def a = list.each { |x| run(x, :b) }\ndef b = 1", "A: a b"),
+            ("def a = \"#{b}\"\ndef b = 1", "A: a b"),
+            ("def a\n  1\nrescue\n  b\nend\ndef b = 1", "A: a b"),
+            ("def a(x = b) = x\ndef b = 1", "A: a b"),
+            ("def a = c(b:)\ndef b = 1", "A: a b"),
+            ("def b=(x)\nend\ndef a; self.b = 1; end", "A: b= a"),
+            ("def b = 1\ndef b=(x)\nend", "A: b b="),
+            // What is written by name.
+            ("field :x\ndef a = update!(x: 1)\ndef b = x", "A: a b"),
+            ("field :x\ndef a = self[:x]\ndef b = x", "A: a b"),
+            ("field :x\ndef a = touch(:x)\ndef b = x", "A: a b"),
+            // What the class says about them.
+            ("before_save :a, if: :b\ndef a = 1\ndef b = 1", "A: a b"),
+            ("before_save :a, unless: :b\ndef a = 1\ndef b = 1", "A: a b"),
+            ("prepended do\nproperty :x\nend\ndef a = x\ndef b = x", "A: a b"),
+            ("concerning :C do\nproperty :x\nend\ndef a = x\ndef b = x", "A: a b"),
+            ("before_action :a, only: :b\ndef a = 1\ndef b = 1", "A: a b"),
+            ("before_action :a, except: %i[b c]\ndef a = 1\ndef b = 1\ndef c = 1", "A: a b c"),
+            ("before_action :a, only: [:b, :c]\ndef a = 1\ndef b = 1\ndef c = 1", "A: a b c"),
+            ("def a = self[:c] = 1\ndef []=(k, v)\nend", "A: a []="),
+            ("def a = attributes[:c]\ndef b = attributes.fetch(:c)\ndef d = attributes[:e]", "A: a b, d"),
+            ("included do\nbefore_save :a, if: :b\nend\ndef a = 1\ndef b = 1", "A: a b"),
+            ("def <<(x)\nend\ndef a = self << 1", "A: << a"),
+            ("def a\nb, c.d = 1, 2\nend\ndef c = 1", "A: a c"),
+            ("alias_method :c, :b\ndef a = c\ndef b = 1", "A: a b"),
+            ("alias c b\ndef a = c\ndef b = 1", "A: a b"),
+            ("field :o\ndelegate :x, to: :o\ndef a = x\ndef b = o", "A: a b"),
+            // From one to the next.
+            ("field :o\ndelegate :p, to: :o\ndelegate :x, to: :p\ndef a = x\ndef b = o", "A: a b"),
+        ] { assert "$body: ${ruby(body)}" == "$body: $want" }
+    }
+}
+
+test "ruby: what does not" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (body, want) in [
+            ("def a = x.b\ndef b = 1", "A: a, b"), ("def a = x&.b\ndef b = 1", "A: a, b"),
+            ("def a(b) = b\ndef b = 1", "A: a, b"),
+            ("def a\n  b = 1\n  b\nend\ndef b = 1", "A: a, b"),
+            ("def a = [1].map { |b| b }\ndef b = 1", "A: a, b"),
+            ("def a = c(b: 1)\ndef b = 1", "A: a, b"),
+            // A symbol that no call is given.
+            ("def a = h[:b]\ndef b = 1", "A: a, b"),
+            ("def a\n  h[:b] = 1\nend\ndef b = 1", "A: a, b"),
+            ("def a = run(h[:b], @h[:b], h.c[:b], h[0][:b])\ndef b = 1", "A: a, b"),
+            ("def a = run(:b => 1)\ndef b = 1", "A: a, b"),
+            ("def a = { :b => 1, c: :b }\ndef b = 1", "A: a, b"),
+            ("def a = run(x == :b, :b != x)\ndef b = 1", "A: a, b"),
+            ("def a = x == :b\ndef b = 1", "A: a, b"),
+            ("def a = [:b]\ndef b = 1", "A: a, b"),
+            ("def a\n  return :b\nend\ndef b = 1", "A: a, b"),
+            ("def a\n  case x\n  when :b then 1\n  end\nend\ndef b = 1", "A: a, b"),
+            ("def a\n  run x do\n    :b\n  end\nend\ndef b = 1", "A: a, b"),
+            ("def a = run(list.each { |x| h[:b]; :b })\ndef b = 1", "A: a, b"),
+            // It is called on what is in the list.
+            ("def a = list.map(&:b)\ndef b = 1", "A: a, b"),
+            ("attr_reader :o, :k\ndef a(*o) = o\ndef b(**k, &o) = k\ndef c(&k) = 1", "A: a, b, c"),
+            // What both take from the framework or a parent says nothing.
+            ("def a = params\ndef b = params", "A: a, b"),
+            ("def a = helper\ndef b = helper", "A: a, b"),
+            ("def a = Other\ndef b = Other", "A: a, b"),
+            // `<=` sets no field called `<`.
+            ("def a = self <= 1\ndef b = self < 2\ndef c = self < 3", "A: a, b, c"),
+            ("before_action :x\ndef a = x\ndef b = x", "A: a, b"),
+            ("after_action :x\naround_action :y\nskip_action :z\ndef a = x + y + z\ndef b = x\ndef c = y\ndef d = z", "A: a, b, c, d"),
+            ("scope :y, -> { order(:x) }\nput(:y) do\n  put :x\nend\nput y: :x\nput y(:x)\ndef a = x\ndef b = x", "A: a, b"),
+            // The constructor sets up everything.
+            ("def initialize; a; b; end\ndef a = 1\ndef b = 1", "A: a, b"),
+            ("before_save :a, :b\ndef a = 1\ndef b = 1", "A: a, b"),
+            ("private :a, :b\ndef a = 1\ndef b = 1", "A: a, b"),
+        ] { assert "$body: ${ruby(body)}" == "$body: $want" }
+    }
+}
+
+test "ruby: which methods belong together" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ruby("def self.a = c\ndef b = a\nclass << self\n  def c = 1\nend") == "A: b; A.: a c"
+        assert ruby("class_methods do\n  def a = 1\nend\nincluded do\n  def b = 1\nend\nThing = Struct.new(:x) do\n  def c = 1\nend") == "A: b; A.: a"
+        assert ruby("def a = 1\nclass B\n  def a = b\n  def b = 1\nend") == "A: a; A::B: a b"
+        // What the class declares is there for its own methods too.
+        assert ruby("X = 1\ndef self.a = X\ndef self.b = X") == "A.: a b"
+        // A field that the parent declares, or a class that includes the module.
+        assert parts([("a.rb", "class A < B\n  def a = x\n  def b = x\nend"), ("b.rb", "class B\n  field :x\nend")]) == "A: a b"
+        assert parts([("a.rb", "module A\n  def a = x\n  def b = x\nend"), ("b.rb", "class B\n  include A\n  field :x\nend")]) == "A: a b"
+        assert parts([("a.rb", "class A\n  def a = x\n  def b = x\nend"), ("b.rb", "class B\n  field :x\nend")]) == "A: a, b"
+        // A parent's method that calls both.
+        assert parts([("a.rb", "class A < B\n  def a = 1\n  def b = 1\n  def c = 1\nend"), ("b.rb", "class B\n  def run\n    a\n    b\n  end\nend")]) == "A: a b, c; B: run"
+        // It calls those of objects, not those of the class itself.
+        assert parts([("a.rb", "class A < B\n  def self.a = 1\n  def self.b = 1\nend"), ("b.rb", "class B\n  def run\n    a\n    b\n  end\nend")]) == "A.: a, b; B: run"
+        assert parts([("a_test.rb", "class A\n  def a = 1\nend")]) == ""
+        assert parts([("a.rb", "class A < Struct.new(:x, :y)\n  def a = x\n  def b = x\n  def c = z\nend")]) == "A: a b, c"
+        assert parts([("a.rb", "class A < B\n  def a = x\n  def b = x\nend"), ("b.rb", "class B\n  property :x\nend")]) == "A: a b"
+    }
+}
+
+test "web: functions of a file" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (text, want) in [
+            ("function a() { return b() }\nexport function b() {}\nfunction c() {}", "a.ts: a b, c"),
+            ("export const a = () => b()\nexport const b = async (x) => x\nconst c = function () {}", "a.ts: a b, c"),
+            ("const X = 1\nfunction a() { return X }\nfunction b() { return X }", "a.ts: a b"),
+            ("const { X, y: Z } = z\nfunction a() { return X }\nfunction b() { return X }\nfunction c() { return Z }\nfunction d() { return Z }", "a.ts: a b, c d"),
+            ("let x: number = 1\nfunction a() { x = 2 }\nfunction b() { return x }", "a.ts: a b"),
+            ("type T = { a: 1 }\nfunction a(x: T) {}\nfunction b(): T {}", "a.ts: a b"),
+            ("class C { x = 1 }\nfunction a() { return new C() }\nfunction b(c: C) {}", "a.ts: a b"),
+            ("interface T { a: 1 }\nfunction a(x: T) {}\nfunction b(): T {}", "a.ts: a b"),
+            ("enum E { A }\nfunction a() { return E.A }\nfunction b() { return E.A }", "a.ts: a b"),
+            ("const enum E { A }\nfunction a() { return E.A }\nfunction b() { return E.A }", "a.ts: a b"),
+            ("namespace N { export const x = 1 }\nfunction a() { return N.x }\nfunction b() { return N.x }", "a.ts: a b"),
+            ("function* a() { yield b() }\nfunction b() {}", "a.ts: a b"),
+            ("const a = forwardRef(() => c)\nconst b = observer(() => c)\nconst c = memo(() => 1)", "a.ts: a b c"),
+            ("function a() { return `x $${b()}` }\nfunction b() {}", "a.ts: a b"),
+            ("export default function a() { return [1].map(b) }\nfunction b() {}", "a.ts: a b"),
+            ("const a = memo(() => b)\nconst b = memo(function b() {})", "a.ts: a b"),
+            // A value that a function uses leads on. One that only lists them does not.
+            ("const T = { b }\nfunction a() { return T }\nfunction b() {}", "a.ts: a b"),
+            ("const T = { a, b }\nfunction a() {}\nfunction b() {}", "a.ts: a, b"),
+            ("export default { a, b }\nfunction a() {}\nfunction b() {}", "a.ts: a, b"),
+            // Not the function of that name.
+            ("function a(x) { return x.b }\nfunction b() {}", "a.ts: a, b"),
+            ("function a() { return { b: 1 } }\nfunction b() {}", "a.ts: a, b"),
+            ("function a() { return { c: 1, b() { return 1 } } }\nfunction b() {}\nfunction c() {}", "a.ts: a, b, c"),
+            // A type has the name of a function.
+            ("function string(v: unknown): string {}\nfunction b(x: string | null, y: Map<string, unknown>) {}\nfunction unknown() {}", "a.ts: string, b, unknown"),
+            ("function string(v) {}\nfunction b(x) { return x ? string(x) : 1 }\nfunction c(x) { return x.map(string) }", "a.ts: string b c"),
+            ("function a(b) { return b }\nfunction b() {}", "a.ts: a, b"),
+            ("const a = <T,>(x: T) => b(x)\nfunction b() {}", "a.ts: a b"),
+            ("const a = <S, T = S>(x: T) => b(x)\nfunction b() {}", "a.ts: a b"),
+            ("type X = { readonly b: Y; a?: Z\n  b: 1 }\nfunction a(): X {}\nfunction b() {}\nfunction c(x: { d: 1\n  b?: 2 }) {}", "a.ts: a, b, c"),
+            ("type X = 1\nconst a: Y<Z, X> = (y) => 1\nfunction b(): X {}", "a.ts: a b"),
+            ("type X = 1\nfunction a(m: Map<Z, X>) {}\nfunction b(): X {}", "a.ts: a b"),
+            ("const c = f<Z, X>(1), d = 1\nfunction a() { return d }\nfunction b() { return d }", "a.ts: a b"),
+            ("function a() { const b = 1; return b }\nfunction b() {}", "a.ts: a, b"),
+            ("function a() { return x.map((b) => b) }\nfunction b() {}", "a.ts: a, b"),
+            ("import { x } from 'x'\nfunction a() { return x }\nfunction b() { return x }", "a.ts: a, b"),
+            // Overloads are one function.
+            ("function a(x: number): void\nfunction a(x: string): void\nfunction a(x) { b() }\nfunction b() {}", "a.ts: a b"),
+        ] { assert "$text: ${web(text)}" == "$text: $want" }
+        assert parts([("a.tsx", "function a() { return <B c={1} /> }\nfunction B() {}")]) == "a.tsx: a B"
+        assert parts([("a.test.ts", "function a() {}")]) == ""
+    }
+}
+
+test "web: classes" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (body, want) in [
+            ("a() { return this.b() }\nb() {}\nc() {}", "A: a b, c"),
+            ("x = 1\na() { return this.x }\nb() { this.x = 2 }", "A: a b"),
+            ("#x = 1\na() { return this.#x }\nb() { return this.#x }", "A: a b"),
+            ("a = () => this.b\nb = async () => {}", "A: a b"),
+            ("private x: Y<Z>\nasync a() { const { x } = this }\nget b() { return this.x }", "A: a b"),
+            ("constructor() { this.a(); this.b() }\na() {}\nb() {}", "A: a, b"),
+            // What the constructor sets is declared.
+            ("constructor() { this.x = 1 }\na() { return this.x }\nb() { return this.x }", "A: a b"),
+            ("constructor(private readonly x: X, y) {}\na() { return this.x }\nb() { return this.x }\nc() { return this.y }\nd() { return this.y }", "A: a b, c, d"),
+            ("a() { return this.props.x }\nb() { return this.props.y }", "A: a, b"),
+            // Set in any method, and React's state.
+            ("a() { this.x = 1 }\nb() { clear(this.x) }\nc() { return this.y }\nd() { return this.y }", "A: a b, c, d"),
+            ("a() { this.setState({}) }\nb() { return this.state.x }", "A: a b"),
+            ("async *a() { return this.b() }\nb() {}", "A: a b"),
+            ("a() { return other.b() }\nb() {}", "A: a, b"),
+            ("static a() { return this.b() }\nb() {}", "A: b"),
+        ] { assert web("export class A extends B {\n$body\n}") == want }
+        assert web("class A {\n  a() { return f() }\n}\nfunction f() {}\nfunction g() {}") == "A: a; a.ts: f, g"
+    }
+}
+
+test "the links of a big class fall into groups" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Two rings of four, held together by one call.
+        let u = survey([("a.rb", "class A\ndef a = b + c + d\ndef b = c + d\ndef c = d\ndef d = 1\ndef e = f + g + h + a\ndef f = g + h\ndef g = h\ndef h = 1\nend")]).units
+        assert u[0].parts.len() == 1
+        let out: Vec<str> = []
+        for g in bflog.cohesion.groups(u[0]) { out.push("${listed(u[0], g.members.view_of())} ${g.inside} ${g.leaving}") }
+        assert std.text.join(out, "; ") == "a b c d 6 1; e f g h 6 1"
+        // What the class says about two of them is a link like others.
+        let said = survey([("a.rb", "class A\nbefore_save :a, if: :b\ndef a = 1\ndef b = 1\nend")]).units
+        assert bflog.cohesion.groups(said[0])[0].inside == 1
+        // The more of them use a field, the less it holds them together: a and b, d and e share `x`.
+        let w = survey([("a.rb", "class A\nfield :x\ndef a = x + b + c\ndef b = x + c\ndef c = g\ndef d = x + e + f\ndef e = x + f\ndef f = 1\ndef g = h + i + j + k\ndef h = i + j + k\ndef i = j + k\ndef j = k\ndef k = 1\nend")]).units
+        let three: Vec<str> = []
+        for g in bflog.cohesion.groups(w[0]) { three.push(listed(w[0], g.members.view_of())) }
+        assert std.text.join(three, "; ") == "g h i j k; a b c; d e f"
+        // The one with the most links comes first.
+        let v = survey([("a.rb", "class A\ndef a = d\ndef b = d\ndef c = d\ndef d = 1\nend")]).units
+        assert listed(v[0], bflog.cohesion.groups(v[0])[0].members.view_of()) == "d a b c"
+    }
+}
+
+/// A class whose eight methods all use one field, and what else it has.
+fn eight(rest: str) -> Vec<(str, str)> { [("a.rb", "class A\nfield :x\ndef a = x\ndef b = x\ndef c = x\ndef d = x\ndef e = x\ndef f = x\ndef g = x\ndef h = x\n$rest\nend\n")] }
+
+test "since: what a change adds apart from the rest" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let two = "def y = z\ndef z = 1"
+        assert change(eight(""), eight(two)) == "a.rb:11 y and z share nothing with the other 8 methods of A"
+        assert change(eight(""), eight("$two\ndef w = z")) == "a.rb:11 y, z and w share nothing with the other 8 methods of A"
+        for (before, after) in [
+            // Linked, one alone, or there before.
+            ("", "def y = z\ndef z = x"), ("", "def y = 1"), ("", "def y = 1\ndef z = 1"), (two.clone(), two.clone()), ("", ""), ("def y = 1", two.clone()),
+            // Other names for the same.
+            (two.clone(), "def v = w\ndef w = 1"), (two.clone(), ""),
+            // One field and its writer.
+            ("", "def y = @y\ndef y=(v)\n  @y = v\nend"),
+        ] { assert change(eight(before), eight(after)) == "" }
+        // Of two new parts, the one as large as the part that is gone is that part.
+        assert change(eight(two), eight("def v = w\ndef w = 1\ndef p = q\ndef q = r\ndef r = 1")) == "a.rb:13 p, q and r share nothing with the other 10 methods of A"
+        // A field that goes by another name, with its writer, hides nothing.
+        assert change(eight("def y = @y\ndef y=(v)\n  @y = v\nend"), eight("def z = @z\ndef z=(v)\n  @z = v\nend\ndef p = q\ndef q = 1")) == "a.rb:15 p and q share nothing with the other 10 methods of A"
+        // One method that is gone is no part by another name.
+        assert change(eight("def p = 1"), eight(two)) == "a.rb:11 y and z share nothing with the other 8 methods of A"
+        // Seven others are too few.
+        let seven = "class A\nfield :x\ndef a = x\ndef b = x\ndef c = x\ndef d = x\ndef e = x\ndef f = x\ndef g = x\n"
+        assert change([("a.rb", "$seven\nend")], [("a.rb", "$seven\n$two\nend")]) == ""
+        // Four of eight hang together, or three.
+        let half = "class A\nfield :x\ndef a = x\ndef b = x\ndef c = x\ndef d = x\ndef e = 1\ndef f = 1\ndef g = 1\ndef h = 1\n"
+        assert change([("a.rb", "$half\nend")], [("a.rb", "$half\n$two\nend")]) == "a.rb:12 y and z share nothing with the other 8 methods of A"
+        let few = "class A\nfield :x\ndef a = x\ndef b = x\ndef c = x\ndef d = 1\ndef e = 1\ndef f = 1\ndef g = 1\ndef h = 1\n"
+        assert change([("a.rb", "$few\nend")], [("a.rb", "$few\n$two\nend")]) == ""
+        // Objects and the class itself are apart.
+        assert change(eight("def self.y = 1\ndef self.z = 1"), eight("$two\ndef self.y = 1\ndef self.z = 1")) == "a.rb:11 y and z share nothing with the other 8 methods of A"
+        // Two classes in JavaScript with one name have nothing in common.
+        let js = "class A {\nx = 1\na() { this.x }\nb() { this.x }\nc() { this.x }\nd() { this.x }\ne() { this.x }\nf() { this.x }\ng() { this.x }\nh() { this.x }\n"
+        let more = "y() { this.z() }\nz() {}\n"
+        assert change([("a.js", "$js}"), ("b.js", "$js$more}")], [("a.js", "$js$more}"), ("b.js", "$js$more}")]) == "a.js:11 y and z share nothing with the other 8 methods of A"
+        // A class that is new, small or never hung together.
+        assert change([], eight(two)) == ""
+        assert change([("a.rb", "class A\ndef a = 1\nend")], [("a.rb", "class A\ndef a = 1\n$two\nend")]) == ""
+        let loose = "class A\ndef a = 1\ndef b = 1\ndef c = 1\ndef d = 1\ndef e = 1\ndef f = 1\ndef g = 1\ndef h = 1\n"
+        assert change([("a.rb", "$loose\nend")], [("a.rb", "$loose\n$two\nend")]) == ""
+        // In another file, the class is the same.
+        assert change(eight(two), [("b.rb", eight(two)[0].1.clone())]) == ""
+        // Opened in two files, it is still one: what is gone from the second is there under another name.
+        assert change([eight("")[0].clone(), ("b.rb", eight(two)[0].1.clone())], [eight("")[0].clone(), ("b.rb", eight("def v = w\ndef w = 1")[0].1.clone())]) == ""
+        assert change(eight(""), [("b.rb", eight(two)[0].1.clone())]) == "b.rb:11 y and z share nothing with the other 8 methods of A"
+    }
+}

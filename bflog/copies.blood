@@ -1,0 +1,84 @@
+/// Finds runs of the same tokens, wherever they start and end. `flay` compares whole statements and misses those.
+namespace bflog.copies
+
+/// The tokens of a file as hashes of all before each one, and where its lines start. `long` are the tokens that end on a later line than they start.
+pub struct Tape { pub sums: Vec<u64>, pub starts: Vec<At>, pub long: Vec<At> }
+
+/// A token and a line: that which it starts, or for a long one that on which it ends. The last start stands for the end of the file.
+@derive(Copy)
+pub struct At { pub token: u64, pub line: u64 }
+
+/// How many earlier places with the same beginning are compared.
+const TRIES: u64 = 8
+
+fn Tape.len(t: Tape) -> u64 { t.sums.len() - 1 }
+
+/// The number of the last line that starts at token `i` or before.
+fn line_at(starts: [At], i: u64) -> u64 {
+    let low: u64 = 0
+    let high = starts.len
+    while high - low > 1 { let mid = (low + high) / 2; if starts[mid].token <= i { low = mid } else { high = mid } }
+    low
+}
+
+/// How many tokens from `i` in `a` and from `k` in `b` are the same.
+fn common(a: Tape, i: u64, b: Tape, k: u64, power: [u64]) -> u64 {
+    let low: u64 = 0
+    let high = std.num.min(a.len() - i, b.len() - k) + 1
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if bflog.scan.between(a.sums.view_of(), power, i, i + mid) == bflog.scan.between(b.sums.view_of(), power, k, k + mid) { low = mid } else { high = mid }
+    }
+    low
+}
+
+fn span(t: Tape, file: u64, from: u64, to: u64, power: [u64]) -> bflog.scan.Span {
+    let shape = bflog.scan.between(t.sums.view_of(), power, from, to)
+    let end_line = t.starts[line_at(t.starts.view_of(), to - 1)].line
+    if t.long.len() > 0 { let x = t.long[line_at(t.long.view_of(), to - 1)]; if x.token < to { end_line = std.num.max(end_line, x.line) } }
+    bflog.scan.Span { file, shape, exact: shape, mass: to - from, line: t.starts[line_at(t.starts.view_of(), from)].line, end_line, start: from }
+}
+
+/// The places of each copy of at least `min` tokens, some more than once. One starts with a line and ends with one.
+pub fn find(tapes: [Tape], min: u64) -> Vec<bflog.scan.Span> {
+    let out: Vec<bflog.scan.Span> = []
+    let longest: u64 = 0
+    for t in tapes { longest = std.num.max(longest, t.len()) }
+    let powers = bflog.scan.powers(longest)
+    let power: [u64] = powers.view_of()
+    let window = std.num.max(min * 4 / 5, 1)
+    // The last place with each beginning, and for each place the one before it with the same.
+    let last: Map<u64, u64> = Map.new()
+    let places: Vec<(u64, u64, u64)> = []
+    for f in 0..tapes.len {
+        let t: view Tape = tapes[f]
+        let starts: [At] = t.starts.view_of()
+        let done: u64 = 0
+        for n in 0..starts.len {
+            let i = starts[n].token
+            if i + window > t.len() { break }
+            let begin = bflog.scan.between(t.sums.view_of(), power, i, i + window)
+            let earlier = last.lookup(begin) ?? bflog.params.NONE
+            if i >= done {
+                let p = earlier
+                for _ in 0..TRIES {
+                    if p == bflog.params.NONE { break }
+                    let (g, k, before) = places[p]
+                    p = before
+                    let same = common(t, i, tapes[g], k, power)
+                    // A list that repeats itself matches one entry along.
+                    if g == f { same = std.num.min(same, i - k) }
+                    if same < min { continue }
+                    let end = starts[line_at(starts, i + same)].token
+                    if end < i + min { continue }
+                    out.push(span(tapes[g], g, k, k + end - i, power))
+                    out.push(span(t, f, i, end, power))
+                    done = std.num.max(done, end)
+                }
+            }
+            last.insert(begin, places.len())
+            places.push((f, i, earlier))
+        }
+    }
+    out
+}

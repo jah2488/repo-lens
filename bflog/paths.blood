@@ -1,0 +1,455 @@
+/// Which file a path in some text means, and which files a tool finds by where they are.
+namespace bflog.paths
+
+/// Folders whose files a tool or a browser loads without an import.
+const PLACED: [str; 5] = ["functions", "edge-functions", "public", "static", "assets"]
+/// Folders that a web framework loads.
+const ROUTED: [str; 12] = ["pages", "app", "routes", "layouts", "server", "plugins", "middleware", "components", "composables", "content", "theme", "api"]
+const FRAMEWORKS: [str; 9] = ["docusaurus.config.", "vercel.json", "next.config.", "astro.config.", "remix.config.", "react-router.config.", "svelte.config.", "nuxt.config.", "gatsby-config."]
+/// Functions that load the files at a path.
+const LOADERS: [str; 8] = ["import", "require", "glob", "globEager", "globSync", "context", "readdir", "readdirSync"]
+/// Functions that take a whole folder.
+const LISTERS: [str; 3] = ["context", "readdir", "readdirSync"]
+/// Folders with the source of a package's entry point.
+const SOURCES: [str; 3] = ["src", "lib", "source"]
+/// Folders of Python files that a framework or a migration tool reads.
+const PYTHON: [str; 4] = ["settings", "migrations", "versions", "alembic"]
+const SCRIPTS: [str; 5] = ["script", "scripts", "bin", "tool", "tools"]
+/// The endings that an import may leave out, longest first.
+const ENDINGS: [str; 13] = [".mjs", ".cjs", ".mts", ".cts", ".jsx", ".tsx", ".js", ".ts", ".scss", ".sass", ".less", ".css", ".module"]
+
+/// The folders with a package.json, and those with the settings of a web framework. The top folder is an empty string.
+pub struct Layout { packages: Map<str, bool>, frameworks: Vec<str> }
+
+/// The files that a path may mean: by the whole path, and by its last parts. Files are numbers from the caller.
+/// `folders` holds each folder with such files, by its whole path and its last parts, and `libraries` the packages that are not ours.
+pub struct Index { whole: Map<u64, Vec<u64>>, ending: Map<u64, Vec<u64>>, folders: Map<u64, bool>, libraries: Map<u64, bool> }
+
+/// What the paths in a text mean: files, folders in which it picks files at run time (`src/images/` for `./images/${a}`), and files of which it takes all exports at once.
+pub struct Links { pub files: Vec<u64>, pub folders: Vec<str>, pub wholes: Vec<u64> }
+
+/// `a/b` and `c.ts` for `a/b/c.ts`.
+pub fn cut(path: str) -> (str, str) {
+    let n = path.len()
+    while n > 0 && path.byte(n - 1) != '/' { n -= 1 }
+    (if n > 0 { path[0..n - 1].clone() } else { "" }, path[n..path.len()].clone())
+}
+
+/// The file name, with its folder if that says more: `c.ts`, `b/index.ts`.
+pub fn short(path: str) -> str {
+    let (folder, base) = cut(path)
+    if !base.starts_with("index.") || folder.len() == 0 { return base }
+    let (_, last) = cut(folder)
+    "$last/$base"
+}
+
+pub fn is_style(path: str) -> bool { path.ends_with(".css") || path.ends_with(".scss") || path.ends_with(".sass") || path.ends_with(".less") }
+
+pub fn layout(paths: [str]) -> Layout {
+    let out = Layout { packages: Map.new(), frameworks: [] }
+    for p in paths {
+        let (folder, base) = cut(p)
+        for f in FRAMEWORKS { if base.starts_with(f) { out.frameworks.push(folder.clone()); break } }
+        // Remix without settings of its own.
+        if base.starts_with("root.") && (folder == "app" || folder.ends_with("/app")) { let (above, _) = cut(folder); out.frameworks.push(move above) }
+        if base == "package.json" { out.packages.insert(move folder, true) }
+    }
+    out
+}
+
+fn has_part(path: str, words: [str]) -> bool {
+    let from: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) != '/' { continue }
+        let part = path[from..i]
+        if bflog.lex.one_of(words, part) || part.starts_with(".") { return true }
+        from = i + 1
+    }
+    false
+}
+
+/// Whether a tool may load the file without any text that names it.
+pub fn placed(l: Layout, path: str) -> bool {
+    let (folder, base) = cut(path)
+    if folder.len() == 0 || l.packages.lookup(folder) is .Some(_) || base.starts_with(".") || base.contains(".config.") || has_part(path, PLACED) { return true }
+    // Rails loads the entry points and Stimulus controllers.
+    if folder.ends_with("app/javascript") || path.contains("app/javascript/controllers/") { return true }
+    let (above, near) = cut(folder)
+    if base.starts_with("index.") && bflog.lex.one_of(SOURCES, near) && l.packages.lookup(above) is .Some(_) { return true }
+    routed(l, path)
+}
+
+/// Whether a Python framework reads the names in the file.
+pub fn is_settings(path: str) -> bool {
+    let (_, base) = cut(path)
+    base.starts_with("settings") || base == "urls.py" || base == "conf.py" || base.ends_with(".conf.py") || has_part(path, PYTHON)
+}
+
+/// Whether a web framework may load the file.
+pub fn routed(l: Layout, path: str) -> bool {
+    for f in l.frameworks {
+        let rest = if f.len() == 0 { path } else if path.starts_with("$f/") { path[f.len() + 1..path.len()] } else { continue }
+        let (near, _) = cut(rest)
+        if near == "" || near == "src" || has_part(rest, ROUTED) { return true }
+    }
+    false
+}
+
+pub fn in_folder(path: str, folders: [str]) -> bool {
+    let from: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) != '/' { continue }
+        if bflog.lex.one_of(folders, path[from..i]) { return true }
+        from = i + 1
+    }
+    false
+}
+
+pub fn is_script(path: str) -> bool { in_folder(path, SCRIPTS) }
+
+/// `a/b` for `a/b.module.css`
+pub fn bare(path: str) -> str {
+    let end = path.len()
+    for e in ENDINGS { if end > e.len() && path[0..end].ends_with(e) { end -= e.len() } }
+    path[0..end].clone()
+}
+
+fn put(mut m: Map<u64, Vec<u64>>, key: str, id: u64) {
+    let h = bflog.lex.hash(key)
+    let list: Vec<u64> = m.remove(h) ?? []
+    if list.len() == 0 || list[list.len() - 1] != id { list.push(id) }
+    m.insert(h, move list)
+}
+
+/// The packages that a package.json gets from elsewhere: each `"a": "^1.0.0"`.
+fn libraries(text: str, mut out: Map<u64, bool>) {
+    // What is between quotes, and whether a colon comes next.
+    let key = ""
+    let from: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) != '"' { continue }
+        let .Some(start) = from else { from = .Some(i + 1); continue }
+        from = .None
+        let word = text[start..i]
+        if i + 1 < text.len() && text.byte(i + 1) == ':' { key = word.clone(); continue }
+        let first = if word.len() > 0 { word.byte(0) } else { 0 }
+        if key.len() > 0 && ((first >= '0' && first <= '9') || first == '^' || first == '~' || first == '>' || first == '*' || word.starts_with("npm:") || word == "latest") { out.insert(bflog.lex.hash(key), true) }
+        key = ""
+    }
+}
+
+/// `manifests` are the texts of all package.json files.
+pub fn index(files: [(str, u64)], manifests: [str]) -> Index {
+    let out = Index { whole: Map.new(), ending: Map.new(), folders: Map.new(), libraries: Map.new() }
+    for text in manifests { libraries(text, mut out.libraries) }
+    let known: Map<str, bool> = Map.new()
+    for (path, id) in files {
+        let (folder, base) = cut(path)
+        let above = folder.clone()
+        while above.len() > 0 && known.lookup(above) is .None {
+            out.folders.insert(bflog.lex.hash(above), true)
+            for i in 0..above.len() { if above.byte(i) == '/' { out.folders.insert(bflog.lex.hash(above[i + 1..above.len()]), true) } }
+            let (next, _) = cut(above)
+            known.insert(move above, true)
+            above = move next
+        }
+        let ways: Vec<str> = [path.clone(), bare(path)]
+        // `a.module` and `a.css`
+        for e in ENDINGS { if path.ends_with(e) { ways.push(path[0..path.len() - e.len()].clone()); break } }
+        if (base.starts_with("index.") || base.starts_with("_index.")) && folder.len() > 0 { ways.push(folder.clone()) }
+        if base.starts_with("_") { let plain = "$folder/${base[1..base.len()]}"; ways.push(bare(plain)); ways.push(move plain) }
+        for w in ways {
+            put(mut out.whole, w, id)
+            put(mut out.ending, w, id)
+            for i in 0..w.len() { if w.byte(i) == '/' { put(mut out.ending, w[i + 1..w.len()], id) } }
+        }
+    }
+    out
+}
+
+/// `a/c` for `../c` in the folder `a/b`.
+pub fn join(folder: str, path: str) -> str {
+    let text = "$folder/$path"
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() && text.byte(i) != '/' { continue }
+        let part = text[from..i]
+        from = i + 1
+        if part == ".." { if parts.len() > 0 { parts.truncate(parts.len() - 1) } } else if part.len() > 0 && part != "." { parts.push(part.clone()) }
+    }
+    std.text.join(parts, "/")
+}
+
+/// How many characters come before the first name in a path.
+fn lead(path: str) -> u64 {
+    let from: u64 = 0
+    while from < path.len() && (path.byte(from) == '.' || path.byte(from) == '/' || path.byte(from) == '~' || path.byte(from) == '@' || path.byte(from) == '$') { from += 1 }
+    from
+}
+
+fn has_slash(s: str) -> bool { s.contains("/") }
+
+/// Adds the files that `path` means, written in a file in `folder`.
+fn resolve(ix: Index, folder: str, path: str, mut out: Vec<u64>) {
+    if path == "." { if ix.whole.lookup(bflog.lex.hash(folder)) is .Some(ids) { for id in ids { out.push(id) } }; return }
+    let end = path.len()
+    // A full stop ends a sentence.
+    while end > 0 && path.byte(end - 1) == '.' && !path[0..end].ends_with("..") { end -= 1 }
+    let text = path[0..end].clone()
+    let near = text.starts_with("./") || text.starts_with("../") || text == ".."
+    if near {
+        let full = join(folder, text)
+        let known = false
+        for way in [full.clone(), bare(full)] { if ix.whole.lookup(bflog.lex.hash(way)) is .Some(ids) { for id in ids { out.push(id) }; known = true } }
+        if known { return }
+    }
+    let alias = text.starts_with("~")
+    let plain = text[lead(text)..text.len()]
+    let cut_at: u64 = 0
+    while cut_at < plain.len() && plain.byte(cut_at) != '/' { cut_at += 1 }
+    let rest = if cut_at < plain.len() { plain[cut_at + 1..plain.len()] } else { "" }
+    // `~ui/a` may mean `src/ui/a` or `src/a`. `@example/blobs` is a package.
+    if has_slash(plain) || plain.contains(".") { for way in [plain.clone(), bare(plain)] { if has_slash(way) || way == plain { add(ix, way, mut out) } } }
+    if has_slash(rest) || (alias && rest.len() > 0) { add(ix, rest, mut out); add(ix, bare(rest), mut out) }
+}
+
+fn add(ix: Index, way: str, mut out: Vec<u64>) { if ix.ending.lookup(bflog.lex.hash(way)) is .Some(ids) { for id in ids { out.push(id) } } }
+
+fn in_path(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' || b == '/' || b == '@' || b == '~' || b == '$' || b == '+' || b >= 128 }
+
+/// Adds the files that an import means whose first folders may be a setting: `ui/a`, else `a`, for `@acme/ui/a`.
+fn tail(ix: Index, path: str, mut out: Vec<u64>) {
+    let from = lead(path)
+    // `@a/b` is one name.
+    let end = from
+    while end < path.len() && path.byte(end) != '/' { end += 1 }
+    if path.starts_with("@") && from == 1 { end += 1; while end < path.len() && path.byte(end) != '/' { end += 1 } }
+    if from < 2 && ix.libraries.lookup(bflog.lex.hash(path[0..std.num.min(end, path.len())])) is .Some(_) { return }
+    let before = out.len()
+    while from < path.len() {
+        let way = path[from..path.len()]
+        add(ix, way, mut out)
+        add(ix, bare(way), mut out)
+        if out.len() > before { return }
+        while from < path.len() && path.byte(from) != '/' { from += 1 }
+        from += 1
+    }
+}
+
+fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+fn is_quote(b: u8) -> bool { b == '"' || b == '\'' || b == '`' }
+
+/// Where the spaces before `at` begin.
+fn trimmed(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i > 0 && (d[i - 1] == ' ' || d[i - 1] == '\n') { i -= 1 }
+    i
+}
+
+/// Where the word that ends at `end` begins.
+fn word_from(d: [u8], end: u64) -> u64 {
+    let i = end
+    while i > 0 && is_letter(d[i - 1]) { i -= 1 }
+    i
+}
+
+/// Whether an import comes before the quote at `at`: `from`, `import`, `import(` or `require(`.
+fn imports(d: [u8], src: str, at: u64) -> bool {
+    let end = trimmed(d, at)
+    let call = end > 0 && d[end - 1] == '('
+    if call { end = trimmed(d, end - 1) }
+    let word = src[word_from(d, end)..end]
+    word == "import" || (call && word == "require") || (!call && word == "from")
+}
+
+/// The name `a` of `* as a from` before the quote at `at`, or an empty string.
+fn namespace_at(d: [u8], src: str, at: u64) -> str {
+    let end = word_from(d, trimmed(d, at))
+    if !src[end..at].starts_with("from") { return "" }
+    let last = trimmed(d, end)
+    let first = word_from(d, last)
+    let next = trimmed(d, first)
+    let as_from = word_from(d, next)
+    let star = trimmed(d, as_from)
+    if src[as_from..next] == "as" && star > 0 && d[star - 1] == '*' { src[first..last].clone() } else { "" }
+}
+
+/// Whether `name` is used after `from` other than for one thing in it: `a[b]` or `f(a)`, but not `a.b`.
+fn taken(d: [u8], src: str, name: str, from: u64) -> bool {
+    let i = from
+    while i < d.len {
+        if !is_letter(d[i]) { i += 1; continue }
+        let start = i
+        while i < d.len && (is_letter(d[i]) || (d[i] >= '0' && d[i] <= '9')) { i += 1 }
+        if src[start..i] != name || (start > 0 && d[start - 1] == '.') { continue }
+        let j = i
+        while j < d.len && (d[j] == ' ' || d[j] == '\n') { j += 1 }
+        // `a: 1` and `a={b}` only share the name.
+        if j < d.len && d[j] != '.' && d[j] != '?' && d[j] != ':' && d[j] != '=' { return true }
+    }
+    false
+}
+
+/// Whether the quote at `at` is added to a folder: `join(__dirname, '`.
+fn beside(d: [u8], src: str, at: u64) -> bool {
+    let end = trimmed(d, at)
+    if end == 0 || d[end - 1] != ',' { return false }
+    let word = src[word_from(d, end - 1)..end - 1]
+    word == "__dirname" || word == "dirname"
+}
+
+/// Whether the text at `at` is in the brackets of a call of one of `words`: `import(`, `require(join(`, `glob<A>([`.
+fn loads(d: [u8], src: str, at: u64, words: [str]) -> bool {
+    let j = at
+    let shut: u64 = 0
+    while j > 0 && at - j < 400 {
+        j -= 1
+        if d[j] == ')' { shut += 1 }
+        if d[j] != '(' { continue }
+        if shut > 0 { shut -= 1; continue }
+        let end = j
+        if end > 0 && d[end - 1] == '>' { while end > 0 && d[end] != '<' { end -= 1 } }
+        let from = end
+        while from > 0 && ((d[from - 1] >= 'a' && d[from - 1] <= 'z') || (d[from - 1] >= 'A' && d[from - 1] <= 'Z')) { from -= 1 }
+        if bflog.lex.one_of(words, src[from..end]) { return true }
+    }
+    false
+}
+
+/// Whether text is added to the string that ends at `i`.
+fn grows(d: [u8], i: u64) -> bool {
+    let j = i + 1
+    while j < d.len && d[j] == ' ' { j += 1 }
+    j < d.len && d[j] == '+'
+}
+
+/// The folder that a whole text between quotes names, if the text at `from` is there to load all of it. Else an empty string.
+fn whole_folder(d: [u8], src: str, from: u64, folder: str, text: str, ix: Index) -> str {
+    let near = text.starts_with("./") || text.starts_with("../")
+    let plain = text[lead(text)..text.len()]
+    let end = plain.len()
+    while end > 0 && plain.byte(end - 1) == '/' { end -= 1 }
+    let next_to = beside(d, src, from - 1)
+    let named = if near || next_to { join(folder, text) } else { plain[0..end].clone() }
+    // A tool that is told of all sources, or of a project, does not load them.
+    if named.len() == 0 || named == "src" || named.ends_with("/src") || ix.folders.lookup(bflog.lex.hash("$named/src")) is .Some(_) || ix.folders.lookup(bflog.lex.hash(named)) is .None { return "" }
+    if loads(d, src, from, LISTERS) { return named }
+    if (near || next_to) && ix.whole.lookup(bflog.lex.hash(named)) is .None { return named }
+    ""
+}
+
+/// The path up to the part that is only known at run time, for a text that ends at `to`: `./a/` for `./a/${b}`, `./a/*` and `'./a/' + b`. Else an empty string.
+fn fixed_part(d: [u8], src: str, from: u64, to: u64) -> str {
+    if to >= d.len { return "" }
+    let text = src[from..to]
+    if d[to] == '{' && text.ends_with("/$") { return text[0..text.len() - 1].clone() }
+    if text.ends_with("/") && (d[to] == '*' || grows(d, to)) { text.clone() } else { "" }
+}
+
+/// Adds the folders from which code picks files, if the text at `from..to` is such a pattern. Says whether it is.
+fn pick(d: [u8], src: str, from: u64, to: u64, folder: str, ix: Index, mut out: Vec<str>) -> bool {
+    let open = fixed_part(d, src, from, to)
+    if open.len() == 0 || open.starts_with("//") || from == 0 { return false }
+    let begin = lead(open)
+    let plain = if begin < open.len() { open[begin..open.len() - 1].clone() } else { "" }
+    let first = is_quote(d[from - 1])
+    // `migrations: ['src/a/*.ts']`, but not all sources.
+    let listed = first && d[to] == '*' && to + 1 < d.len && d[to + 1] == '.' && ix.folders.lookup(bflog.lex.hash(plain)) is .Some(_) && !open.ends_with("src/")
+    // `__dirname + '/a/*'` and `${__dirname}/a/*`
+    let before = trimmed(d, from - 1)
+    let stuck = open.starts_with("/") && d[to] == '*' && (d[from - 1] == '}' || (first && before > 0 && d[before - 1] == '+'))
+    if !stuck && !listed && !loads(d, src, from, LOADERS) { return false }
+    let near = open.starts_with("./") || open.starts_with("../")
+    let named = if near || stuck { join(folder, open) } else { plain.clone() }
+    if named.len() > 0 { out.push("$named/") }
+    // `@app/a/` may mean `src/a/`.
+    if begin == 1 && !near && open.byte(0) != '/' { let (_, rest) = halves(plain); if rest.len() > 0 { out.push("$rest/") } }
+    true
+}
+
+/// `a` and `b/c` for `a/b/c`.
+fn halves(path: str) -> (str, str) {
+    let i: u64 = 0
+    while i < path.len() && path.byte(i) != '/' { i += 1 }
+    (path[0..i].clone(), if i < path.len() { path[i + 1..path.len()].clone() } else { "" })
+}
+
+/// The files that a path in a package.json means. It may name what is built from `src`: `dist/a.js`.
+fn entry(ix: Index, folder: str, text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    resolve(ix, folder, text, mut out)
+    if text.starts_with("@") { return out }
+    let (_, rest) = halves(text[lead(text)..text.len()])
+    if rest.len() > 0 { resolve(ix, folder, "./src/${bare(rest)}", mut out) }
+    out
+}
+
+/// The files that a path means in a text that is no code. `src/a.handler` may be an export of `src/a.js`.
+fn setting(ix: Index, folder: str, text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    resolve(ix, folder, text, mut out)
+    if out.len() > 0 || !has_slash(text) { return out }
+    let dot = text.len() - 1
+    while dot > 0 && text.byte(dot) != '.' && text.byte(dot) != '/' { dot -= 1 }
+    if dot > 0 && text.byte(dot) == '.' { resolve(ix, folder, text[0..dot].clone(), mut out) }
+    out
+}
+
+/// The files that a path elsewhere in code means.
+fn mentioned(ix: Index, folder: str, text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    resolve(ix, folder, text, mut out)
+    out
+}
+
+/// The files that an import means.
+fn imported(ix: Index, folder: str, text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    resolve(ix, folder, text, mut out)
+    if out.len() == 0 && !text.starts_with("./") && !text.starts_with("../") { tail(ix, text, mut out) }
+    out
+}
+
+/// The files that `text` means in an import of the file at `path`.
+pub fn meant(ix: Index, path: str, text: str) -> Vec<u64> { let (folder, _) = cut(path); imported(ix, folder, text) }
+
+/// Looks up every path in a text.
+pub fn links(d: [u8], src: str, path: str, ix: Index) -> Links {
+    let out = Links { files: [], folders: [], wholes: [] }
+    if ix.whole.len() == 0 { return out }
+    let (folder, base) = cut(path)
+    let known = bflog.lex.lang_of(path) is .Some(_)
+    let code = known && !base.contains(".config.") && !base.starts_with(".")
+    let style = is_style(path)
+    // The paths so far, and whether one was in an import.
+    let seen: Map<u64, bool> = Map.new()
+    let i: u64 = 0
+    while i < d.len {
+        if !in_path(d[i]) { i += 1; continue }
+        let from = i
+        let telling = false
+        while i < d.len && in_path(d[i]) { if d[i] == '/' || d[i] == '.' { telling = true }; i += 1 }
+        let text = src[from..i]
+        let quoted = from > 0 && i < d.len && is_quote(d[from - 1]) && (d[i] == d[from - 1] || d[i] == '?')
+        let main = quoted && base == "package.json"
+        let named = quoted && !main && (style || imports(d, src, from - 1))
+        if code && quoted && !named { let all_of = whole_folder(d, src, from, folder, text.clone(), ix); if all_of.len() > 0 { out.folders.push("$all_of/"); continue } }
+        if !named && !main && (!telling || i - from < 2) { continue }
+        if code && pick(d, src, from, i, folder, ix, mut out.folders) { continue }
+        let space = if named && known { namespace_at(d, src, from - 1) } else { "" }
+        let key = bflog.lex.hash(text)
+        if space.len() == 0 { if seen.lookup(key) is .Some(before) { if before || !named { continue } } }
+        seen.insert(key, named)
+        let found = if main { entry(ix, folder, text) } else if named { imported(ix, folder, text) } else if known { mentioned(ix, folder, text) } else { setting(ix, folder, text) }
+        if space.len() > 0 && found.len() > 0 && taken(d, src, space, i) { for id in found { out.wholes.push(id) } }
+        for id in found { out.files.push(id) }
+    }
+    out
+}
+
+/// The folder in `folders` that holds the file, or an empty string.
+pub fn picked(path: str, folders: [str]) -> str {
+    for f in folders { if path.starts_with(f) || path.contains("/$f") { return f.clone() } }
+    ""
+}

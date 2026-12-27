@@ -1,0 +1,275 @@
+/// What JavaScript and TypeScript files import, and which file each path means.
+namespace bflog.deps_web
+
+const NONE: u64 = bflog.params.NONE
+
+/// A path in an import. `types` is set if it only takes types, which are gone when the code runs.
+pub struct Import { pub path: str, pub line: u64, pub types: bool }
+
+/// `"~ui/*": ["src/ui/*"]` in a tsconfig, for the files in `folder`. `before` is what stands before the star, and `open` is set if there is one.
+/// `main` is set for the settings that editors use, such as tsconfig.json.
+struct Alias { folder: str, before: str, open: bool, to: Vec<str>, main: bool }
+
+/// A tsconfig as written. `paths` has each name with where it leads. `base` is the `baseUrl`, seen from the top folder.
+struct Settings { folder: str, extends: Vec<str>, base: Option<str>, paths: Vec<(str, Vec<str>)> }
+
+/// A package.json. `entries` are its `exports`, one for each path that a name may mean, and `mains` the other ways to name its entry point.
+struct Package { folder: str, entries: Vec<(str, str)>, mains: Vec<str> }
+
+/// All web files by their path.
+pub struct Places { known: Map<str, u64>, aliases: Vec<Alias>, packages: Map<str, Package>, index: bflog.paths.Index }
+
+/// The endings that an import may leave out, in the order of TypeScript.
+const ENDINGS: [str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+/// TypeScript code names the file that will be built from it.
+const BUILT: [(str, str); 5] = [(".js", ".ts"), (".js", ".tsx"), (".jsx", ".tsx"), (".mjs", ".mts"), (".cjs", ".cts")]
+
+fn word(src: str, t: [bflog.lex.Token], i: u64) -> str { bflog.calls.word(src, t, i) }
+fn code(t: [bflog.lex.Token], i: u64) -> u64 { bflog.calls.code(t, i) }
+fn is_text(t: [bflog.lex.Token], i: u64) -> bool { i < t.len && t[i].kind == bflog.lex.Kind.Text }
+
+/// The text at token `i` without its quotes, or an empty string if a part of it is made at run time.
+fn path_text(src: str, t: [bflog.lex.Token], i: u64) -> str {
+    let w = word(src, t, i)
+    if w.len() > 2 && w.starts_with("`") { return if w.ends_with("`") && !w.contains("$${") { w[1..w.len() - 1].clone() } else { "" } }
+    bflog.calls.named(src, t, i)
+}
+
+/// The `from` and its path at token `i`, or `NONE`.
+fn from_at(src: str, t: [bflog.lex.Token], i: u64) -> u64 { if word(src, t, i) == "from" && is_text(t, i + 1) { i + 1 } else { NONE } }
+
+/// Whether the names in the braces at `from..to` are all types.
+fn all_types(src: str, t: [bflog.lex.Token], from: u64, to: u64) -> bool {
+    let some = false
+    let start = true
+    for i in from..to {
+        // `{ type as a }` takes something called `type`.
+        if start && !(word(src, t, i) == "type" && i + 1 < to && code(t, i + 1) != 44 && word(src, t, i + 1) != "as") { return false }
+        start = code(t, i) == 44 && i + 1 < to
+        some = true
+    }
+    some
+}
+
+pub fn read(src: str, l: bflog.lex.Lang) -> Vec<Import> {
+    let toks = bflog.lex.tokens(src, l)
+    let mates = bflog.scan.mates(src, toks.view_of(), true)
+    let t = toks.view_of()
+    let out: Vec<Import> = []
+    for i in 0..t.len {
+        let w = word(src, t, i)
+        if w != "import" && w != "require" && w != "export" { continue }
+        if i > 0 && (t[i - 1].code == 46 || t[i - 1].code == bflog.lex.OPTIONAL_DOT) { continue }
+        if code(t, i + 1) == 40 {
+            if w == "export" || !is_text(t, i + 2) || (code(t, i + 3) != 41 && code(t, i + 3) != 44) { continue }
+            // `typeof import('a')`, `type B = import('a')`, and `import('a').B`, where a promise has no `B`.
+            let to = mates[i + 1]
+            let part = if to != NONE && code(t, to + 1) == 46 { word(src, t, to + 2) } else { "" }
+            let types = (i > 2 && code(t, i - 1) == 61 && word(src, t, i - 3) == "type") || (w == "import" && ((i > 0 && word(src, t, i - 1) == "typeof") || (part.len() > 0 && part != "then" && part != "catch" && part != "finally")))
+            out.push(Import { path: path_text(src, t, i + 2), line: t[i].line, types })
+            continue
+        }
+        if w == "require" || !(t[i].first || code(t, i - 1) == 59 || code(t, i - 1) == 125) { continue }
+        if w == "import" && is_text(t, i + 1) { out.push(Import { path: path_text(src, t, i + 1), line: t[i].line, types: false }); continue }
+        let j = i + 1
+        // `import type from 'a'` takes something called `type`.
+        let types = word(src, t, j) == "type" && code(t, j + 1) != 44 && (from_at(src, t, j + 1) == NONE)
+        if types { j += 1 }
+        let plain = false
+        let listed = false
+        let at = NONE
+        while j < t.len && at == NONE {
+            if code(t, j) == 123 && mates[j] != NONE {
+                let to = mates[j]
+                if all_types(src, t, j + 1, to) { listed = true } else { plain = true }
+                j = to + 1
+            } else if code(t, j) == 42 {
+                plain = true
+                j += if word(src, t, j + 1) == "as" { 3 } else { 1 }
+            } else if code(t, j) == 44 { j += 1 } else if w == "import" && bflog.calls.is_name(src, t, j) && from_at(src, t, j) == NONE && code(t, j + 1) != 61 {
+                plain = true
+                j += 1
+            } else { at = from_at(src, t, j); if at == NONE { break } }
+        }
+        if at != NONE { out.push(Import { path: path_text(src, t, at), line: t[at].line, types: types || (listed && !plain) }) }
+    }
+    out
+}
+
+/// The tokens of a JSON text, which may have comments, and the bracket that closes each.
+fn json(text: str) -> (Vec<bflog.lex.Token>, Vec<u64>) {
+    let .Some(l) = bflog.lex.lang_of("a.ts") else { return ([], []) }
+    let toks = bflog.lex.tokens(text, l)
+    let mates = bflog.scan.mates(text, toks.view_of(), true)
+    (move toks, move mates)
+}
+
+/// Where the values of an object start, with their names. `open` is its bracket.
+fn fields(text: str, t: [bflog.lex.Token], mates: [u64], open: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    if code(t, open) != 123 || mates[open] == NONE { return out }
+    let i = open + 1
+    while i < mates[open] {
+        if is_text(t, i) && code(t, i + 1) == 58 && i + 2 < mates[open] {
+            out.push((bflog.calls.named(text, t, i), i + 2))
+            i += 2
+        }
+        i = if (code(t, i) == 123 || code(t, i) == 91) && mates[i] != NONE { mates[i] + 1 } else { i + 1 }
+    }
+    out
+}
+
+/// All texts in the value at `i`: one, or those in a list or an object.
+fn texts(text: str, t: [bflog.lex.Token], mates: [u64], i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let end = if (code(t, i) == 123 || code(t, i) == 91) && mates[i] != NONE { mates[i] } else { i + 1 }
+    for k in i..end { if is_text(t, k) && code(t, k + 1) != 58 { out.push(bflog.calls.named(text, t, k)) } }
+    out
+}
+
+fn settings(path: str, text: str) -> Settings {
+    let (folder, _) = bflog.paths.cut(path)
+    let out = Settings { folder: folder.clone(), extends: [], base: .None, paths: [] }
+    let (toks, mates) = json(text)
+    let t = toks.view_of()
+    for (name, at) in fields(text, t, mates.view_of(), 0) {
+        if name == "extends" { for x in texts(text, t, mates.view_of(), at) { if x.starts_with(".") { out.extends.push(bflog.paths.join(folder, x)) } } }
+        if name != "compilerOptions" { continue }
+        for (option, value) in fields(text, t, mates.view_of(), at) {
+            if option == "baseUrl" && is_text(t, value) { out.base = .Some(bflog.paths.join(folder, bflog.calls.named(text, t, value))) }
+            if option == "paths" { for (alias, to) in fields(text, t, mates.view_of(), value) { out.paths.push((alias.clone(), texts(text, t, mates.view_of(), to))) } }
+        }
+    }
+    out
+}
+
+/// The `baseUrl` and the paths of some settings, their own or those they extend. The paths come with the folder they start in if there is no `baseUrl`.
+fn settled(all: Map<str, Settings>, path: str, depth: u64) -> (Option<str>, Vec<(str, Vec<str>)>, str) {
+    let out: (Option<str>, Vec<(str, Vec<str>)>, str) = (.None, [], "")
+    if depth > 8 { return out }
+    let .Some(s) = all.lookup(path) else { return out }
+    for x in s.extends {
+        let full = if all.lookup(x) is .Some(_) { x.clone() } else { "$x.json" }
+        let (base, paths, from) = settled(all, full, depth + 1)
+        if base is .Some(_) { out.0 = move base }
+        if paths.len() > 0 { out.1 = move paths; out.2 = move from }
+    }
+    if s.base is .Some(b) { out.0 = .Some(b.clone()) }
+    if s.paths.len() > 0 { out.1 = s.paths.clone(); out.2 = s.folder.clone() }
+    out
+}
+
+fn aliases(all: Map<str, Settings>, path: str, mut out: Vec<Alias>) {
+    let (folder, name) = bflog.paths.cut(path)
+    let main = name == "tsconfig.json" || name == "jsconfig.json"
+    let (base, paths, from) = settled(all, path, 0)
+    let start = if base is .Some(b) { b.clone() } else { move from }
+    for (alias, targets) in paths {
+        let to: Vec<str> = []
+        for x in targets { to.push(bflog.paths.join(start, x)) }
+        let open = alias.ends_with("*")
+        out.push(Alias { folder: folder.clone(), before: if open { alias[0..alias.len() - 1].clone() } else { alias.clone() }, open, to: move to, main })
+    }
+    // Every path may start there.
+    if base is .Some(b) { out.push(Alias { folder: move folder, before: "", open: true, to: [bflog.paths.join(b, "*")], main }) }
+}
+
+/// The package and its name, if it has one.
+fn package(path: str, text: str) -> Option<(str, Package)> {
+    let (folder, _) = bflog.paths.cut(path)
+    let (toks, mates) = json(text)
+    let (t, m) = (toks.view_of(), mates.view_of())
+    let name = ""
+    let out = Package { folder: move folder, entries: [], mains: [] }
+    for (key, at) in fields(text, t, m, 0) {
+        if key == "name" && is_text(t, at) { name = bflog.calls.named(text, t, at) }
+        if (key == "source" || key == "module" || key == "main" || key == "types") && is_text(t, at) { out.mains.push(bflog.calls.named(text, t, at)) }
+        if key != "exports" { continue }
+        let parts = fields(text, t, m, at)
+        if parts.len() == 0 || !parts[0].0.starts_with(".") { for x in texts(text, t, m, at) { out.entries.push((".", x.clone())) }; continue }
+        for (part, value) in parts { for x in texts(text, t, m, value) { out.entries.push((part.clone(), x.clone())) } }
+    }
+    if name.len() > 0 { .Some((move name, move out)) } else { .None }
+}
+
+/// `files` are the web files with their numbers, and `others` the texts that are no code.
+pub fn places(files: [(str, u64)], others: [bflog.Other]) -> Places {
+    let known: Map<str, u64> = Map.new()
+    for (path, id) in files { known.insert(path.clone(), id) }
+    let all: Map<str, Settings> = Map.new()
+    let packages: Map<str, Package> = Map.new()
+    let manifests: Vec<str> = []
+    for o in others {
+        let (_, base) = bflog.paths.cut(o.path)
+        if base == "package.json" {
+            manifests.push(o.text.clone())
+            if package(o.path, o.text) is .Some(p) { packages.insert(p.0.clone(), p.1.clone()) }
+        }
+        if (base.starts_with("tsconfig") || base == "jsconfig.json") && base.ends_with(".json") { all.insert(o.path.clone(), settings(o.path, o.text)) }
+    }
+    let found: Vec<Alias> = []
+    for path in all.keys_view() { aliases(all, path, mut found) }
+    // The nearest settings first, and there the longest name.
+    found.sort_by(|a: Alias, b: Alias| -> std.Ordering {
+        if a.folder.len() != b.folder.len() { return if a.folder.len() > b.folder.len() { .Less } else { .Greater } }
+        if a.main != b.main { return if a.main { .Less } else { .Greater } }
+        if a.open != b.open { return if b.open { .Less } else { .Greater } }
+        b.before.len().cmp(a.before.len())
+    })
+    Places { known: move known, aliases: move found, packages: move packages, index: bflog.paths.index(files, manifests.view_of()) }
+}
+
+/// The file that the path `full` means, which may leave out its ending.
+fn file_at(p: Places, full: str) -> Option<u64> {
+    for (built, source) in BUILT { if full.ends_with(built) { if p.known.lookup("${full[0..full.len() - built.len()]}$source") is .Some(id) { return .Some(id) } } }
+    if p.known.lookup(full) is .Some(id) { return .Some(id) }
+    for e in ENDINGS { if p.known.lookup("$full$e") is .Some(id) { return .Some(id) } }
+    for e in ENDINGS { if p.known.lookup(if full.len() == 0 { "index$e" } else { "$full/index$e" }) is .Some(id) { return .Some(id) } }
+    .None
+}
+
+/// The file that `text` means as a path into a package of this repository.
+fn packaged(p: Places, text: str) -> Option<u64> {
+    // `@a/b` is one name.
+    let end: u64 = 0
+    while end < text.len() && text.byte(end) != '/' { end += 1 }
+    if text.starts_with("@") { end += 1; while end < text.len() && text.byte(end) != '/' { end += 1 } }
+    let end = std.num.min(end, text.len())
+    let .Some(own) = p.packages.lookup(text[0..end]) else { return .None }
+    let part = ".${text[end..text.len()]}"
+    for (name, to) in own.entries {
+        let star = name.find("*") catch { _ => NONE }
+        let full = if name == part { to.clone() } else if star != NONE && part.starts_with(name[0..star]) && part.ends_with(name[star + 1..name.len()]) && part.len() >= name.len() { to.replace("*", part[star..part.len() - (name.len() - star - 1)]) } else { continue }
+        if file_at(p, bflog.paths.join(own.folder, full)) is .Some(id) { return .Some(id) }
+    }
+    if part == "." { for m in own.mains { if file_at(p, bflog.paths.join(own.folder, m)) is .Some(id) { return .Some(id) } } }
+    // What the package names may be built from its sources.
+    if file_at(p, bflog.paths.join(own.folder, part)) is .Some(id) { return .Some(id) }
+    file_at(p, bflog.paths.join("${own.folder}/src", part))
+}
+
+@derive(Eq)
+pub enum Meaning { File { id: u64 }, Several, Nothing }
+
+/// The file that `text` means in an import of the file at `path`. `Nothing` is a package, or no file of ours.
+pub fn meaning(p: Places, files: [str], path: str, text: str) -> Meaning {
+    let (folder, _) = bflog.paths.cut(path)
+    if text.starts_with("./") || text.starts_with("../") || text == "." || text == ".." { return if file_at(p, bflog.paths.join(folder, text)) is .Some(id) { .File { id } } else { .Nothing } }
+    let named = false
+    for a in p.aliases {
+        if a.folder.len() > 0 && !path.starts_with("${a.folder}/") { continue }
+        if if a.open { !text.starts_with(a.before) } else { text != a.before } { continue }
+        for to in a.to { if file_at(p, if a.open && to.ends_with("*") { "${to[0..to.len() - 1]}${text[a.before.len()..text.len()]}" } else { to.clone() }) is .Some(id) { return .File { id } } }
+        // `*` alone takes every package too.
+        if a.before.len() > 0 { named = true }
+    }
+    if packaged(p, text) is .Some(id) { return .File { id } }
+    // Only what cannot be a package is an alias that some other tool knows: `~/a`, `@/a`, `#a`, `/a`.
+    if named || !(text.starts_with("~") || text.starts_with("@/") || text.starts_with("#") || text.starts_with("/") || text.starts_with("$$")) { return .Nothing }
+    let ids = bflog.paths.meant(p.index, path, text)
+    if ids.len() == 0 { return .Nothing }
+    let stem = bflog.paths.bare(files[ids[0]])
+    let best = ids[0]
+    for id in ids { if bflog.paths.bare(files[id]) != stem { return .Several }; if files[id] < files[best] { best = id } }
+    .File { id: best }
+}

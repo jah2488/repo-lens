@@ -1,0 +1,65 @@
+namespace bflog.tests.since
+
+fn sorted(move files: Vec<(str, str)>) -> bflog.Files {
+    let read: Vec<(str, Option<str>)> = []
+    for (path, text) in move files { read.push((move path, .Some(move text))) }
+    bflog.sort_files(move read)
+}
+
+/// What the change from the first files to the second did, as `cause: name`.
+fn change(move before: Vec<(str, str)>, move after: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for e in bflog.since.compare(bflog.unused.survey(sorted(move before)), bflog.unused.survey(sorted(move after))) { out.push("${bflog.since.title(e.cause)}: ${bflog.described(e.finding)}") }
+    std.text.join(out, "; ")
+}
+
+test "code that lost its last user is listed, and what was unused before is not" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert change([("a.rb", "def a; end\ndef b; end\n"), ("run.txt", "a")], [("a.rb", "def a; end\ndef b; end\n"), ("run.txt", "")]) == "Lost its last user: a"
+        assert change([("a.rb", "def a; end\n")], [("a.rb", "def a; end\n")]) == ""
+    }
+}
+
+test "code that only tests still use says so" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert change([("a.rb", "def a; end\n"), ("run.txt", "a"), ("test/a_test.rb", "a\n")], [("a.rb", "def a; end\n"), ("run.txt", ""), ("test/a_test.rb", "a\n")]) == "Lost its last user: a (only tests use it now)"
+    }
+}
+
+test "new code is listed by who uses it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert change([("a.rb", "")], [("a.rb", "def a; end\ndef b; end\ndef c; end\n"), ("test/a_test.rb", "a\n"), ("run.txt", "c")]) == "New, only tests use it: a; New, nothing uses it yet: b"
+    }
+}
+
+test "code that was only moved is not new" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert change([("a.rb", "def a; end\n")], [("b.rb", "def a; end\n")]) == ""
+        assert change([("a.rb", "def a; end\n"), ("run.txt", "a")], [("b.rb", "def a; end\n"), ("run.txt", "")]) == "Lost its last user: a"
+        // The first one is still there, so the second is new.
+        assert change([("a.rb", "def a; end\n")], [("a.rb", "def a; end\n"), ("b.rb", "def a; end\n")]) == "New, nothing uses it yet: a"
+    }
+}
+
+test "what was in an unused class did not lose its user when the class gets one" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert change([("a.rb", "class A\n  def b; end\nend\n")], [("a.rb", "class A\n  def b; end\nend\n"), ("run.txt", "A")]) == ""
+    }
+}
+
+test "code to check by hand is left out" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert change([("a.js", "")], [("a.js", "exports.b = function () {};\n")]) == ""
+    }
+}
+
+test "methods with one name in two classes are told apart" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let twins = "class A\n  def b; end\nend\nclass C\n  def b; end\nend\n"
+        assert change([("a.rb", twins.clone()), ("run.txt", "C b")], [("a.rb", twins), ("run.txt", "C")]) == "Lost its last user: b"
+        // Another class's method is no move.
+        assert change([("a.rb", "class A\n  def b; end\nend\n"), ("run.txt", "A C b")], [("c.rb", "class C\n  def b; end\nend\n"), ("run.txt", "A C")]) == "New, nothing uses it yet: b"
+        // A class that got another name is.
+        assert change([("a.rb", "class A\n  def b; end\nend\n"), ("run.txt", "A C b")], [("a.rb", "class C\n  def b; end\nend\n"), ("run.txt", "A C")]) == "Lost its last user: b"
+    }
+}

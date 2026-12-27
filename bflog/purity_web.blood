@@ -1,0 +1,736 @@
+/// What each function of a JavaScript or TypeScript file does by itself, and what it calls.
+namespace bflog.purity_web
+
+const NONE: u64 = bflog.params.NONE
+
+/// Methods that only calculate, on text, numbers, lists, dates and promises.
+pub const VALUES: [str; 141] = [
+    "map", "filter", "reduce", "reduceRight", "flatMap", "flat", "find", "findIndex", "findLast", "findLastIndex", "some", "every", "includes", "indexOf", "lastIndexOf", "slice", "concat", "join", "forEach", "at", "keys", "values", "entries", "toSorted", "toReversed", "toSpliced", "with",
+    "toString", "toFixed", "toPrecision", "toLocaleString", "toLocaleDateString", "toLocaleTimeString", "toISOString", "toJSON", "valueOf", "hasOwnProperty", "isPrototypeOf", "split", "trim", "trimStart", "trimEnd", "toLowerCase", "toUpperCase", "toLocaleLowerCase", "toLocaleUpperCase", "startsWith", "endsWith", "replace", "replaceAll", "match", "matchAll", "test", "padStart", "padEnd", "repeat", "charAt", "charCodeAt", "codePointAt", "substring", "substr", "localeCompare", "normalize", "search",
+    "getTime", "getFullYear", "getMonth", "getDate", "getDay", "getHours", "getMinutes", "getSeconds", "getMilliseconds", "getTimezoneOffset", "getUTCFullYear", "getUTCMonth", "getUTCDate", "getUTCDay", "getUTCHours", "getUTCMinutes", "getUTCSeconds",
+    "then", "catch", "finally", "json", "text", "blob", "arrayBuffer", "formData", "bind", "size", "union", "intersection", "difference", "isSubsetOf", "description", "format", "formatToParts", "resolvedOptions", "resolve", "reject", "all", "race", "allSettled", "any",
+    "getIn", "toJS", "toArray", "isEmpty", "first", "last", "setIn", "mergeIn", "updateIn", "deleteIn", "filterNot", "sortBy", "groupBy", "toList", "toMap", "toSet", "valueSeq", "keySeq", "getAttribute", "getData", "toDate", "parse", "safeParse", "optional", "nullable", "string", "number", "boolean", "object", "array", "enum", "literal", "describe", "min", "max", "extend",
+]
+/// Methods whose result is a new list, text or object.
+const COPIES: [str; 40] = [
+    "map", "filter", "flatMap", "flat", "slice", "concat", "join", "toSorted", "toReversed", "toSpliced", "with", "split", "trim", "trimStart", "trimEnd", "toLowerCase", "toUpperCase", "replace", "replaceAll", "match", "matchAll", "substring", "substr", "padStart", "padEnd", "repeat", "toString", "toFixed", "toISOString", "toLocaleString",
+    "keys", "values", "entries", "from", "of", "fromEntries", "parse", "stringify", "normalize", "getTime",
+]
+/// Methods that change a list and give it back.
+const KEEPS: [str; 6] = ["sort", "reverse", "fill", "copyWithin", "add", "set"]
+const MUTATORS: [str; 23] = ["setHours", "setMinutes", "setSeconds", "setMilliseconds", "setDate", "setMonth", "setFullYear", "setTime", "setUTCHours", "setUTCMinutes", "setUTCSeconds", "setUTCDate", "setUTCMonth", "setUTCFullYear", "push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"]
+/// Those of a map or a set, which other objects have too.
+const STORES: [str; 5] = ["set", "add", "delete", "clear", "append"]
+/// Methods that a list which never changes has too: there they give back a new one.
+const EITHER: [str; 5] = ["set", "add", "delete", "push", "unshift"]
+/// Methods that only read the page.
+const VIEWS: [str; 16] = ["querySelector", "querySelectorAll", "getElementById", "getElementsByClassName", "getElementsByTagName", "getElementsByName", "closest", "getBoundingClientRect", "getClientRects", "matchMedia", "getComputedStyle", "getSelection", "hasFocus", "elementFromPoint", "getPropertyValue", "getContext"]
+/// Methods that reach the page, the network or storage.
+const REACHES: [str; 42] = [
+    "addEventListener", "removeEventListener", "dispatchEvent", "preventDefault", "stopPropagation", "stopImmediatePropagation", "focus", "blur", "click", "scrollTo", "scrollIntoView", "scrollBy", "select", "submit", "reset", "appendChild", "removeChild", "replaceChild", "replaceChildren", "insertBefore", "insertAdjacentHTML", "insertAdjacentElement", "insertAdjacentText", "setAttribute", "setAttributeNS", "removeAttribute", "toggleAttribute", "setProperty", "removeProperty", "showModal", "observe", "unobserve", "disconnect",
+    "postMessage", "sendBeacon", "writeText", "readText", "pushState", "replaceState", "unmount", "listen", "abort",
+]
+/// How the name of a method starts that reaches outside, as a guess.
+const VERBS: [str; 27] = ["fetch", "send", "save", "delete", "destroy", "publish", "enqueue", "upload", "download", "persist", "notify", "deliver", "query", "execute", "request", "commit", "insert", "upsert", "subscribe", "unsubscribe", "navigate", "connect", "sync", "redirect", "post", "patch", "invalidate"]
+const LOGGERS: [str; 11] = ["console", "logger", "log", "Bugsnag", "Sentry", "bugsnag", "amplitude", "analytics", "datadogRum", "datadogLogs", "newrelic"]
+/// Objects that only calculate.
+const PLAIN: [str; 36] = [
+    "Math", "JSON", "Object", "Array", "Number", "String", "Boolean", "Promise", "Intl", "Symbol", "Reflect", "Buffer", "URL", "URLSearchParams", "BigInt", "Date", "RegExp", "Error", "TypeError", "RangeError", "Map", "Set", "WeakMap", "WeakSet", "Response", "Request", "Headers", "FormData", "Blob", "TextEncoder", "TextDecoder", "Uint8Array", "ArrayBuffer", "AbortController", "Proxy", "React",
+]
+const PLAIN_CALLS: [str; 16] = ["String", "Number", "Boolean", "BigInt", "Symbol", "Array", "Object", "Error", "parseInt", "parseFloat", "isNaN", "isFinite", "encodeURIComponent", "decodeURIComponent", "encodeURI", "structuredClone"]
+/// Objects of the browser and of Node that hold what everybody shares.
+const PAGE: [str; 16] = ["window", "document", "localStorage", "sessionStorage", "navigator", "history", "location", "indexedDB", "caches", "globalThis", "Deno", "Bun", "chrome", "self", "Netlify", "screen"]
+const PAGE_CALLS: [str; 15] = ["fetch", "alert", "confirm", "prompt", "setTimeout", "setInterval", "clearTimeout", "clearInterval", "requestAnimationFrame", "cancelAnimationFrame", "queueMicrotask", "setImmediate", "requestIdleCallback", "importScripts", "open"]
+const PAGE_CLASSES: [str; 12] = ["XMLHttpRequest", "WebSocket", "EventSource", "Worker", "SharedWorker", "BroadcastChannel", "Notification", "Audio", "MutationObserver", "IntersectionObserver", "ResizeObserver", "FileReader"]
+/// Packages that only calculate, by the first part of their name.
+const PLAIN_PACKAGES: [str; 35] = ["lodash", "lodash-es", "ramda", "date-fns", "clsx", "classnames", "zod", "yup", "dayjs", "moment", "path", "node:path", "url", "node:url", "util", "node:util", "querystring", "query-string", "qs", "immer", "reselect", "deepmerge", "fast-deep-equal", "semver", "ms", "slugify", "tailwind-merge", "react/jsx-runtime", "prop-types", "immutable", "bytes", "color", "invariant", "tiny-invariant", "buffer"]
+/// The functions of lodash that change their first argument.
+const CHANGING: [str; 22] = ["set", "setWith", "unset", "update", "updateWith", "assign", "assignIn", "assignWith", "merge", "mergeWith", "defaults", "defaultsDeep", "extend", "pull", "pullAll", "pullAllBy", "pullAllWith", "pullAt", "remove", "fill", "reverse", "bindAll"]
+const REACHING_PACKAGES: [str; 25] = ["fs", "node:fs", "fs-extra", "child_process", "node:child_process", "http", "node:http", "https", "node:https", "net", "node:net", "dns", "axios", "node-fetch", "undici", "got", "ky", "redis", "ioredis", "pg", "postgres", "knex", "mongodb", "execa", "@netlify/blobs"]
+const CLOCK_PACKAGES: [str; 4] = ["uuid", "nanoid", "ulid", "cuid"]
+/// Makes a part of a page that is not on it yet.
+const PIECES: [str; 5] = ["createElement", "createElementNS", "createTextNode", "createDocumentFragment", "createComment"]
+/// Changes a part of a page: only the function's own while it is not on the page.
+const BUILDS: [str; 16] = ["append", "appendChild", "prepend", "insertBefore", "replaceChild", "replaceChildren", "removeChild", "setAttribute", "setAttributeNS", "removeAttribute", "toggleAttribute", "addEventListener", "insertAdjacentHTML", "insertAdjacentElement", "insertAdjacentText", "setProperty"]
+/// Methods that answer a request, on what servers call `res`.
+const ANSWERS: [str; 13] = ["send", "end", "sendStatus", "sendFile", "redirect", "render", "setHeader", "writeHead", "write", "cookie", "clearCookie", "status", "json"]
+/// Methods to wait for that only work on what is there. Others that are waited for may be a query: `await User.find({})`.
+const SETTLED: [str; 11] = ["then", "catch", "finally", "json", "text", "blob", "arrayBuffer", "formData", "parse", "safeParse", "bind"]
+/// Hooks that load something.
+const LOADS: [str; 7] = ["useQuery", "useQueries", "useSuspenseQuery", "useInfiniteQuery", "useSuspenseInfiniteQuery", "useSWR", "useFetcher"]
+/// Hooks that read state, and those that only arrange something.
+const STATES: [str; 13] = ["useState", "useReducer", "useRef", "useContext", "useSelector", "useSyncExternalStore", "useStore", "useParams", "useLocation", "useSearchParams", "useRouteMatch", "useLoaderData", "useAtomValue"]
+const HOOKS: [str; 22] = ["useEffect", "useLayoutEffect", "useInsertionEffect", "useMemo", "useCallback", "useId", "useDebugValue", "useDeferredValue", "useTransition", "useImperativeHandle", "useDispatch", "useMutation", "useQueryClient", "useNavigate", "useHistory", "memo", "forwardRef", "createContext", "lazy", "createElement", "cloneElement", "isValidElement"]
+const RESERVED: [str; 24] = ["return", "typeof", "await", "void", "delete", "new", "throw", "in", "of", "instanceof", "yield", "async", "super", "import", "require", "as", "extends", "satisfies", "keyof", "const", "let", "var", "export", "default"]
+
+/// `Param` is what the function was given. `Setter` changes the state of a component, `Dispatch` that of a store, and `Ref` holds what outlives a rendering. `Function` is one of the file's, and `Let` can be set again.
+@derive(Copy, Eq)
+enum What { Value, Param, Setter, Dispatch, Ref, Function, Let }
+
+/// A variable, and the number of its function if it holds one.
+@derive(Copy)
+struct Var { origin: bflog.purity.Origin, what: What, unit: u64 = NONE }
+
+/// A name from another file: what it is called there, or `*` for all of it, and the path.
+struct Import { name: str, path: str }
+
+/// A file. `home` is the unit of each token, `quiet` marks the tokens of parameters and of declared names, and `sets` each `=` that gives a new variable its value.
+/// `vars` are the variables of each unit, with those outside functions last.
+pub struct File { src: str, t: Vec<bflog.lex.Token>, mate: Vec<u64>, home: Vec<u64>, quiet: Vec<bool>, sets: Vec<bool>, outer: Vec<u64>, vars: Vec<Map<str, Var>>, imports: Map<str, Import> }
+
+pub fn File.word(f: File, i: u64) -> str { bflog.calls.word(f.src, f.t.view_of(), i) }
+pub fn File.code(f: File, i: u64) -> u64 { bflog.calls.code(f.t.view_of(), i) }
+pub fn File.is_name(f: File, i: u64) -> bool { bflog.calls.is_name(f.src, f.t.view_of(), i) }
+pub fn File.is_dot(f: File, i: u64) -> bool { f.code(i) == 46 || f.code(i) == bflog.lex.OPTIONAL_DOT }
+fn File.is_dotted(f: File, n: u64) -> bool { n > 1 && f.is_dot(n - 1) }
+fn File.joined(f: File, i: u64) -> bool { i > 0 && i < f.t.len() && f.t[i].start == f.t[i - 1].end }
+/// The token after the one at `i` and all that it opens.
+pub fn File.past(f: File, i: u64) -> u64 { bflog.calls.after(f.mate.view_of(), i) }
+
+/// The variable `name` as unit `u` sees it: its own, one of a function around it, or one of the file.
+fn File.variable(f: File, u: u64, name: str) -> Option<Var> {
+    let at = u
+    while at != NONE {
+        if f.vars[at].lookup(name) is .Some(v) {
+            if at == u || v.what == What.Ref { return .Some(v) }
+            // What the outer function made is its own. What it was given is not.
+            return .Some(Var { origin: if v.origin == bflog.purity.Origin.Fresh { .Held } else { .Other }, ..v })
+        }
+        at = f.outer[at]
+    }
+    let last = f.vars.len() - 1
+    if f.vars[last].lookup(name) is .Some(v) { return .Some(Var { origin: .Other, ..v }) }
+    .None
+}
+
+/// Whether `name` is a variable of a function around unit `u`.
+fn File.is_outer(f: File, u: u64, name: str) -> bool {
+    let at = f.outer[u]
+    while at != NONE { if f.vars[at].lookup(name) is .Some(_) { return true }; at = f.outer[at] }
+    false
+}
+
+/// The name of what is called with the arguments that open at token `o`: `a.b(`, `a.b?.(`.
+fn File.callee(f: File, o: u64) -> u64 { if o > 1 && f.code(o - 1) == bflog.lex.OPTIONAL_DOT { o - 2 } else { bflog.scan.callee(f.t.view_of(), f.mate.view_of(), o) } }
+/// Whether token `n` can be that name. `a.delete` can, `delete` can not.
+fn File.is_callee(f: File, n: u64) -> bool { f.is_name(n) && (f.is_dotted(n) || !bflog.lex.one_of(RESERVED, f.word(n))) }
+
+/// Whether the call that ends at `n`, its name, makes a new object: `new A.B(`.
+fn File.is_new(f: File, n: u64) -> bool {
+    let j = n
+    while f.is_dotted(j) && f.is_name(j - 2) { j -= 2 }
+    j > 0 && f.word(j - 1) == "new"
+}
+
+/// The first token of the chain that ends with the name at token `n`: `a` in `a.b(c).d`.
+fn File.root(f: File, n: u64) -> u64 {
+    let j = n
+    while f.is_dotted(j) {
+        j -= 2
+        while f.code(j) == 33 && j > 0 { j -= 1 }
+        while (f.code(j) == 41 || f.code(j) == 93) && f.mate[j] != NONE && f.mate[j] > 0 {
+            let open = f.mate[j]
+            let k = if f.code(open) == 40 { f.callee(open) } else { open - 1 }
+            if !f.is_name(k) && f.code(k) != 41 && f.code(k) != 93 { return open }
+            j = k
+        }
+    }
+    j
+}
+
+/// Whether the `:` at token `i` ends `case a:` or `default:`.
+fn File.is_label(f: File, i: u64) -> bool {
+    let j = i
+    while j > 0 {
+        j -= 1
+        if f.t[j].kind == bflog.lex.Kind.Case || f.word(j) == "default" { return true }
+        let c = f.code(j)
+        if c == 41 && f.mate[j] != NONE { j = f.mate[j]; continue }
+        if c == 123 || c == 125 || c == 59 || c == 40 || c == 44 || c == 63 { return false }
+    }
+    false
+}
+
+/// Whether something takes the value of the chain that starts at token `i`: `a = b.c()`, `d(b.c())`, `(b) => b.c()`.
+fn File.is_used(f: File, i: u64) -> bool {
+    if i == 0 { return false }
+    let c = f.code(i - 1)
+    if c == 58 && f.is_label(i - 1) { return false }
+    if f.word(i - 1) == "return" || c == 61 || c == 40 || c == 44 || c == 58 || c == 63 || c == 91 || c == bflog.lex.OR || c == bflog.lex.NULLISH || c == 0x2E2E2E { return true }
+    c == bflog.lex.FAT_ARROW && ((i > 1 && f.word(i - 2) == f.word(i)) || (i > 2 && f.code(i - 2) == 41 && f.word(i - 3) == f.word(i)))
+}
+
+/// Where the value that ends at token `e` comes from, as unit `u` sees it.
+fn File.value(f: File, u: u64, e: u64, depth: u64) -> bflog.purity.Origin {
+    if depth > 60 { return .Other }
+    let x = f.t[e]
+    if x.kind == bflog.lex.Kind.Number || x.kind == bflog.lex.Kind.Text || x.code == 125 { return .Fresh }
+    let m = f.mate[e]
+    if x.code == 41 && m != NONE && m < e {
+        if m == 0 { return .Other }
+        let n = f.callee(m)
+        if f.is_callee(n) { return f.given(u, n, depth + 1) }
+        return if e > m + 1 { f.value(u, e - 1, depth + 1) } else { .Other }
+    }
+    if x.code == 93 && m != NONE && m < e {
+        let after = m > 0 && ((f.is_name(m - 1) && !bflog.lex.one_of(RESERVED, f.word(m - 1))) || f.code(m - 1) == 41 || f.code(m - 1) == 93 || f.is_dot(m - 1))
+        if !after { return .Fresh }
+        return f.value(u, if f.is_dot(m - 1) && m > 1 { m - 2 } else { m - 1 }, depth + 1)
+    }
+    if x.code == 33 && e > 0 { return f.value(u, e - 1, depth + 1) }
+    if !f.is_name(e) { return .Other }
+    let w = f.word(e)
+    if f.is_dotted(e) { let o = f.value(u, e - 2, depth + 1); return if o == bflog.purity.Origin.Same { .Mine } else { o } }
+    if w == "this" { return .Same }
+    if w == "null" || w == "undefined" || w == "true" || w == "false" { return .Fresh }
+    if f.variable(u, w) is .Some(v) { return if v.what == What.Ref { .Mine } else { v.origin } }
+    .Other
+}
+
+/// Where the result of the call of the name at token `n` comes from.
+fn File.given(f: File, u: u64, n: u64, depth: u64) -> bflog.purity.Origin {
+    let w = f.word(n)
+    if f.is_new(n) { return .Fresh }
+    if !f.is_dotted(n) {
+        if f.imports.lookup(w) is .Some(x) { if bflog.lex.one_of(PLAIN_PACKAGES, package(x.path)) { return .Fresh } }
+        return if bflog.lex.one_of(PLAIN_CALLS, w) { .Fresh } else { .Other }
+    }
+    let on = f.word(n - 2)
+    if on == "Object" && (w == "assign" || w == "freeze") {
+        let to = f.mate[if f.code(n + 1) == 40 { n + 1 } else { n }]
+        return if to == NONE || to <= n + 2 { .Other } else { f.result(u, n + 2, to) }
+    }
+    if bflog.lex.one_of(COPIES, w) || (on == "document" && bflog.lex.one_of(PIECES, w)) { return .Fresh }
+    if bflog.lex.one_of(KEEPS, w) || bflog.lex.one_of(EITHER, w) { return f.value(u, n - 2, depth + 1) }
+    .Other
+}
+
+/// The first of these operators in the expression that starts at token `from`, outside brackets, or `NONE`.
+fn File.first(f: File, from: u64, to: u64, codes: [u64]) -> u64 {
+    let j = from
+    while j < to {
+        let c = f.code(j)
+        for x in codes { if c == x { return j } }
+        if c == 44 || c == 59 || c == 41 || c == 93 || c == 125 { return NONE }
+        j = f.past(j)
+    }
+    NONE
+}
+
+/// Where the expression that starts at token `from` comes from. It ends at a comma or at `to`.
+fn File.result(f: File, u: u64, from: u64, to: u64) -> bflog.purity.Origin {
+    let i = from
+    while i < to && (f.word(i) == "await" || f.code(i) == 0x2E2E2E) { i += 1 }
+    if i >= to { return .Fresh }
+    if f.code(i) == 33 || f.code(i) == 45 || f.code(i) == 43 || f.word(i) == "typeof" || f.word(i) == "function" || f.word(i) == "async" || f.word(i) == "new" { return .Fresh }
+    // `(a) => b`
+    if f.code(f.past(i)) == bflog.lex.FAT_ARROW || (f.code(i) == 40 && f.code(f.past(i)) == 58) { return .Fresh }
+    // `a ? b : c` is one of two, and so is `a || b`. `a && b` is the last.
+    let ask = f.first(i, to, [63])
+    if ask != NONE {
+        let other = f.first(ask + 1, to, [58])
+        return if other == NONE { .Other } else { bflog.purity.either(f.result(u, ask + 1, other), f.result(u, other + 1, to)) }
+    }
+    let or = f.first(i, to, [bflog.lex.OR, bflog.lex.NULLISH])
+    if or != NONE { return bflog.purity.either(f.result(u, i, or), f.result(u, or + 1, to)) }
+    let and = f.first(i, to, [bflog.lex.AND])
+    if and != NONE { return f.result(u, and + 1, to) }
+    let last = i
+    let next = f.past(i)
+    while next < to {
+        let c = f.code(next)
+        if f.is_dot(next) { if next + 1 >= to { break }; last = next + 1; if f.code(last) == 40 || f.code(last) == 91 { last = f.mate[last]; if last == NONE { return .Other } }; next = f.past(next + 1); continue }
+        if (c == 40 || c == 91) && f.joined(next) && f.mate[next] != NONE { last = f.mate[next]; next = last + 1; continue }
+        if c == 33 && f.joined(next) { next += 1; continue }
+        if c == 60 { let k = next; while k < to && f.code(k) != 40 && f.code(k) != 59 { k += 1 }; if k < to && f.code(k) == 40 && f.code(k - 1) == 62 && f.joined(k) { next = k; continue } }
+        break
+    }
+    if f.t[i].kind == bflog.lex.Kind.Text || f.code(i) == 123 && last == i { return .Fresh }
+    let o = f.value(u, if last == i && f.mate[i] != NONE && f.mate[i] > i { f.mate[i] } else { last }, 0)
+    if next >= to { return o }
+    let c = f.code(next)
+    if f.t[next].kind == bflog.lex.Kind.Op && c != 44 && c != 59 && c != 41 && c != 93 && c != 125 && c != 58 && !f.t[next].first { return .Fresh }
+    o
+}
+
+/// The end of the statement at token `i`: a `;`, a bracket that closes around it, or a line that starts anew.
+fn File.statement_end(f: File, i: u64) -> u64 {
+    let j = i
+    while j < f.t.len() {
+        let c = f.code(j)
+        if c == 59 || c == 41 || c == 93 || c == 125 { return j }
+        if j > i && f.t[j].first {
+            let p = f.t[j - 1]
+            let open = p.kind == bflog.lex.Kind.Op && p.code != 41 && p.code != 93 && p.code != 125 && p.code != 62
+            if !open && (c == 0 || c == 40 || c == 91 || c == 123) { return j }
+        }
+        j = f.past(j)
+    }
+    f.t.len()
+}
+
+/// The names that the pattern in `from..to` declares: `a`, `{ b, c: d, ...e }` or `[f, g]`. Types and values are left out.
+pub fn File.names(f: File, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = from
+    for e in f.cuts(from, to) {
+        let i = at
+        at = e + 1
+        while i < e && (f.code(i) == 0x2E2E2E || bflog.lex.one_of(["public", "private", "protected", "readonly", "override"], f.word(i)) && f.is_name(i + 1)) { i += 1 }
+        if i >= e { continue }
+        if (f.code(i) == 123 || f.code(i) == 91) && f.mate[i] != NONE { for n in f.names(i + 1, f.mate[i]) { out.push(n) }; continue }
+        if !f.is_name(i) { continue }
+        // `c: d` in a pattern, `c: D` in a list of parameters.
+        if f.code(i + 1) == 58 && from > 0 && f.code(from - 1) == 123 { for n in f.names(i + 2, e) { out.push(n) }; continue }
+        out.push(i)
+    }
+    out
+}
+
+/// The commas in `from..to` outside brackets and types, and `to`. `Map<a, b>` has none.
+pub fn File.cuts(f: File, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let j = from
+    while j < to {
+        if f.code(j) == 44 { out.push(j) }
+        // `<a, b = a>(c) => d`
+        let generic = f.code(j) == 60 && j > 0 && (f.code(j - 1) == 61 || f.word(j - 1) == "async") && (f.code(j + 2) == 44 || f.code(j + 2) == 61 || f.word(j + 2) == "extends")
+        if generic { while j < to && f.code(j) != 40 { j += 1 } } else { j = if f.code(j) == 60 { f.type_end(j) } else { f.past(j) } }
+    }
+    out.push(to)
+    out
+}
+
+/// Where the parameters of the function `e` are.
+pub fn File.parameters(f: File, e: bflog.params.Extent) -> (u64, u64) {
+    let j = e.start
+    while j < e.body && f.code(j) != 40 && !(f.is_name(j) && f.code(j + 1) == bflog.lex.FAT_ARROW) { j += 1 }
+    if f.code(j) == 40 && f.mate[j] != NONE { (j + 1, f.mate[j]) } else if j < e.body { (j, j + 1) } else { (j, j) }
+}
+
+/// The `(` that holds the argument at token `i`, or `NONE`.
+fn File.holder(f: File, i: u64) -> u64 {
+    let j = i
+    while j > 0 {
+        j -= 1
+        let c = f.code(j)
+        if c == 40 { return j }
+        if (c == 41 || c == 93 || c == 125) && f.mate[j] != NONE { j = f.mate[j]; continue }
+        if c == 123 || c == 91 || c == 59 || c == 58 || c == 61 || c == bflog.lex.FAT_ARROW || f.word(j) == "return" { return NONE }
+    }
+    NONE
+}
+
+/// Whether the function that starts at token `i` belongs to the one around it, which hands it to a call that runs it: `a.map((b) => c)`.
+fn File.folds(f: File, i: u64) -> bool {
+    let o = f.holder(i)
+    if o == NONE { return false }
+    if o == 0 { return true }
+    let n = f.callee(o)
+    // `(a && b)`, but `(() => 1)()`
+    if !f.is_name(n) { return f.code(i - 1) == 40 }
+    // Redux runs `(dispatch) => a` when it is handed to the store.
+    let first = if f.word(i) == "async" { i + 1 } else { i }
+    f.word(n) != "useCallback" && f.word(first) != "dispatch" && !(f.code(first) == 40 && f.word(first + 1) == "dispatch")
+}
+
+fn put(mut f: File, u: u64, name: str, v: Var) {
+    let k = if u == NONE { f.vars.len() - 1 } else { u }
+    if f.vars[k].remove(name) is .Some(old) { f.vars[k].insert(name.clone(), Var { origin: bflog.purity.either(old.origin, v.origin), what: if v.what == What.Value { old.what } else { v.what }, unit: if v.unit == NONE { old.unit } else { v.unit } }); return }
+    f.vars[k].insert(name.clone(), v)
+}
+
+/// The token after the `<...>` of a type that opens at token `i`, or the next one if it does not close.
+pub fn File.type_end(f: File, i: u64) -> u64 {
+    let deep: u64 = 0
+    let j = i
+    while j < f.t.len() && f.code(j) != 59 && f.code(j) != 61 {
+        let c = f.code(j)
+        let shuts: u64 = if c == 62 { 1 } else if c == 0x3E3E { 2 } else if c == 0x3E3E3E { 3 } else { 0 }
+        if c == 60 { deep += 1 }
+        if shuts > 0 { if shuts >= deep { return j + 1 }; deep -= shuts }
+        j = f.past(j)
+    }
+    i + 1
+}
+
+/// Notes the variables that the `const`, `let` or `var` at token `i` declares. `opens` has the unit of each function by its first token.
+fn declare(mut f: File, i: u64, opens: Map<u64, u64>) {
+    let u = f.home[i]
+    let again = f.word(i) != "const"
+    let j = i + 1
+    while j < f.t.len() {
+        let whole = f.code(j) == 123 || f.code(j) == 91
+        let past = f.past(j)
+        let names = f.names(j, if whole && f.mate[j] != NONE { f.mate[j] + 1 } else { j + 1 })
+        for k in j..std.num.min(past, f.t.len()) { f.quiet[k] = true }
+        // Over the type, to the value.
+        let k = past
+        while k < f.t.len() && f.code(k) != 61 && f.code(k) != 44 && f.code(k) != 59 && f.code(k) != 41 && f.code(k) != 125 && f.word(k) != "of" && f.word(k) != "in" && !(f.t[k].first && f.code(k) == 0) { k = if f.code(k) == 60 { f.type_end(k) } else { f.past(k) } }
+        for q in past..std.num.min(k, f.t.len()) { f.quiet[q] = true }
+        let c = f.code(k)
+        let origin: bflog.purity.Origin = .Fresh
+        let state = ""
+        let unit = NONE
+        if c == 61 {
+            f.sets[k] = true
+            origin = f.result(u, k + 1, f.statement_end(k + 1))
+            let n = k + 1
+            while f.is_name(n) && f.is_dot(n + 1) { n += 2 }
+            state = f.word(n)
+            unit = opens.lookup(k + 1) ?? NONE
+            if state == "useCallback" { let o = n + 1; while o < f.t.len() && f.code(o) != 40 && f.code(o) != 59 { o += 1 }; unit = opens.lookup(o + 1) ?? NONE }
+        } else if f.word(k) == "of" || f.word(k) == "in" {
+            let o = f.result(u, k + 1, f.t.len())
+            origin = if o == bflog.purity.Origin.Passed || o == bflog.purity.Origin.Mine { o } else { .Other }
+        }
+        // `const a = require('b')`
+        let needs = c == 61 && f.word(k + 1) == "require" && f.code(k + 2) == 40 && k + 3 < f.t.len() && f.t[k + 3].kind == bflog.lex.Kind.Text
+        for q in 0..names.len() {
+            if needs { f.imports.insert(f.word(names[q]), Import { name: if whole { f.word(names[q]) } else { "*" }, path: bflog.calls.named(f.src, f.t.view_of(), k + 3) }); continue }
+            let what: What = if unit != NONE { .Function }
+                else if whole && q == 1 && (state == "useState" || state == "useReducer" || state == "useAtom" || state == "useSearchParams") { .Setter }
+                else if state == "useSetAtom" { .Setter }
+                else if state == "useDispatch" || state == "useAppDispatch" { .Dispatch }
+                else if state == "useRef" { .Ref }
+                else if again { .Let } else if origin == bflog.purity.Origin.Passed { .Param } else { .Value }
+            put(mut f, u, f.word(names[q]), Var { origin, what, unit })
+        }
+        // `let a = 1, b = 2`
+        if c != 44 && c != 61 { return }
+        let end = k
+        if c == 61 { end = f.cuts(k + 1, f.statement_end(k + 1))[0] }
+        if f.code(end) != 44 { return }
+        j = end + 1
+    }
+}
+
+/// Reads the `import` at token `i`.
+fn bring(mut f: File, i: u64) {
+    let j = i + 1
+    let names: Vec<(str, str)> = []
+    let listed = false
+    while j < f.t.len() && f.t[j].kind != bflog.lex.Kind.Text && f.code(j) != 59 && f.code(j) != 40 {
+        let w = f.word(j)
+        if f.code(j) == 123 { listed = true }
+        if f.code(j) == 125 { listed = false }
+        if f.code(j) == 42 && f.word(j + 1) == "as" { names.push((f.word(j + 2), "*")); j += 3; continue }
+        if f.is_name(j) && w != "from" && w != "type" {
+            if f.word(j + 1) == "as" { names.push((f.word(j + 2), w)); j += 3; continue }
+            names.push((w.clone(), if listed { w.clone() } else { "default" }))
+        }
+        j += 1
+    }
+    if j >= f.t.len() || f.t[j].kind != bflog.lex.Kind.Text { return }
+    let path = bflog.calls.named(f.src, f.t.view_of(), j)
+    for k in i..j { f.quiet[k] = true }
+    for (local, name) in names { f.imports.insert(local.clone(), Import { name: name.clone(), path: path.clone() }) }
+}
+
+/// Whether a function of a package changes its first argument.
+fn changes_first(path: str, name: str) -> bool { let p = package(path); (p == "lodash" || p == "lodash-es") && bflog.lex.one_of(CHANGING, name) }
+
+/// The package of an import: `@a/b` in `@a/b/c`, `lodash` in `lodash/map`.
+fn package(path: str) -> str {
+    let i: u64 = 0
+    let slashes: u64 = if path.starts_with("@") { 2 } else { 1 }
+    while i < path.len() { if path.byte(i) == '/' { slashes -= 1; if slashes == 0 { return path[0..i].clone() } }; i += 1 }
+    path.clone()
+}
+
+/// The first word of a name: `fetch` in `fetchPosts`.
+fn verb(name: str) -> str {
+    let i: u64 = 0
+    while i < name.len() && !bflog.lex.is_upper(name.byte(i)) && name.byte(i) != '_' { i += 1 }
+    name[0..i].clone()
+}
+
+/// Where the argument number `n` in `from..to` comes from. One that is not there is new.
+fn File.argument(f: File, u: u64, n: u64, from: u64, to: u64) -> bflog.purity.Origin {
+    let at = from
+    let k: u64 = 0
+    for e in bflog.calls.cuts(f.t.view_of(), f.mate.view_of(), from, to) { if k == n { return f.result(u, at, e) }; at = e + 1; k += 1 }
+    .Fresh
+}
+
+/// Where the arguments in `from..to` come from, taken together.
+fn File.passed(f: File, u: u64, from: u64, to: u64) -> bflog.purity.Origin {
+    let out: bflog.purity.Origin = .Fresh
+    if from >= to { return out }
+    let at = from
+    for e in bflog.calls.cuts(f.t.view_of(), f.mate.view_of(), from, to) {
+        if at < e { let o = f.result(u, at, e); out = bflog.purity.either(out, if o == bflog.purity.Origin.Same { .Mine } else { o }) }
+        at = e + 1
+    }
+    out
+}
+
+/// Notes the change to what ends at token `e`: a variable, `a.b` or `a[b]`.
+fn assign(f: File, mut out: bflog.purity.Unit, u: u64, e: u64, what: str) {
+    let line = f.t[e].line
+    let index = f.code(e) == 93 && f.mate[e] != NONE && f.mate[e] > 0
+    if index && !(f.is_name(f.mate[e] - 1) || f.code(f.mate[e] - 1) == 41 || f.code(f.mate[e] - 1) == 93 || f.is_dot(f.mate[e] - 1)) { out.changes += 1; return }
+    if !index && !f.is_name(e) { return }
+    if index || f.is_dotted(e) {
+        let on = if index { if f.is_dot(f.mate[e] - 1) { f.mate[e] - 2 } else { f.mate[e] - 1 } } else { e - 2 }
+        let first = f.root(if index { on } else { e })
+        let w = f.word(first)
+        let text = if index { "${f.word(on)}[]$what" } else { "${f.word(e)}$what" }
+        if f.variable(u, w) is .None && bflog.lex.one_of(PAGE, w) { out.act(bflog.purity.OUTSIDE, line, move text); return }
+        // The page's elements: `a.style.width = b`.
+        out.write(f.value(u, on, 0), line, move text)
+        return
+    }
+    let w = f.word(e)
+    if f.vars[u].lookup(w) is .Some(_) { out.changes += 1; return }
+    let held = f.is_outer(u, w)
+    // `a ??= b` only keeps what it works out.
+    let keeps = f.code(e + 1) == bflog.lex.NULLISH_SET || f.code(e + 1) == bflog.lex.OR_SET
+    out.act(if held { bflog.purity.HELD } else if keeps { bflog.purity.AROUND } else { bflog.purity.SHARED }, line, "$w$what")
+}
+
+/// Notes what the call of the name at token `n`, with its arguments from token `o`, does.
+fn call(f: File, mut out: bflog.purity.Unit, u: u64, n: u64, o: u64) {
+    let w = f.word(n)
+    let line = f.t[n].line
+    let to = if f.mate[o] == NONE { o + 1 } else { f.mate[o] }
+    let with = f.passed(u, o + 1, to)
+    let made = f.is_new(n)
+    let first = f.root(n)
+    let waits = first > 0 && f.word(first - 1) == "await"
+    handed(f, mut out, u, o + 1, to)
+    if !f.is_dotted(n) {
+        if f.variable(u, w) is .Some(v) {
+            if v.what == What.Function { out.calls.push(bflog.purity.Call { how: .Local, name: w.clone(), local: v.unit, line, with }); return }
+            if v.what == What.Setter { out.act(bflog.purity.OWN, line, move w); return }
+            if v.what == What.Dispatch { out.act(bflog.purity.SHARED, line, move w); return }
+            // Redux gives these to the functions it runs.
+            if w == "dispatch" { out.act(bflog.purity.SHARED, line, move w); return }
+            if w == "getState" { out.act(bflog.purity.AROUND, line, move w); return }
+            // A function that it was given does what the caller has it do.
+            // Its own caller does not see what the function around it was given: `(run) => ({ find: async () => await run(1) })`.
+            if v.what == What.Param && waits && f.vars[u].lookup(w) is .None { out.act(bflog.purity.OUTSIDE, line, move w); return }
+            if v.what == What.Param || w == "resolve" || w == "reject" { return }
+            out.calls.push(bflog.purity.Call { how: .Method, name: move w, line, with, hint: if waits { bflog.purity.OUTSIDE } else { 0u64 } })
+            return
+        }
+        if f.imports.lookup(w) is .Some(x) { if changes_first(x.path, if x.name == "default" { w.clone() } else { x.name.clone() }) { out.write(f.argument(u, 0, o + 1, to), line, move w); return }; imported(mut out, x, if x.name == "default" || x.name == "*" { w.clone() } else { x.name.clone() }, made, line, with, waits); return }
+        if made {
+            if w == "Date" { if to == o + 1 { out.notes |= bflog.purity.CLOCK }; return }
+            if bflog.lex.one_of(PAGE_CLASSES, w) { out.act(bflog.purity.OUTSIDE, line, "new $w"); return }
+            out.calls.push(bflog.purity.Call { how: .New, name: "new $w", class: w.clone(), line, on: .Fresh, with, sure: bflog.lex.one_of(PLAIN, w) || w.ends_with("Error") })
+            return
+        }
+        if bflog.lex.one_of(PLAIN_CALLS, w) || bflog.lex.one_of(HOOKS, w) || w == "Date" { return }
+        if bflog.lex.one_of(VIEWS, w) { out.act(bflog.purity.AROUND, line, move w); return }
+        if bflog.lex.one_of(PAGE_CALLS, w) { out.act(bflog.purity.OUTSIDE, line, move w); return }
+        if bflog.lex.one_of(STATES, w) { out.act(bflog.purity.READS, line, move w); return }
+        out.calls.push(bflog.purity.Call { how: .Import, name: move w, line, with, hint: guessed(f.word(n), waits) })
+        return
+    }
+    let root = f.word(first)
+    let free = f.is_name(first) && f.variable(u, root) is .None
+    if bflog.lex.one_of(LOGGERS, root) { out.notes |= bflog.purity.LOGS; return }
+    if free {
+        if (root == "Math" && w == "random") || (root == "Date" && w == "now") || root == "performance" || root == "crypto" { out.notes |= bflog.purity.CLOCK; return }
+        if root == "Object" && (w == "assign" || w == "defineProperty" || w == "defineProperties" || w == "setPrototypeOf") || root == "Reflect" && (w == "set" || w == "deleteProperty" || w == "defineProperty" || w == "setPrototypeOf") {
+            out.write(f.argument(u, 0, o + 1, to), line, "$root.$w")
+            return
+        }
+        if root == "process" { out.act(if w == "exit" || w == "on" || w == "kill" || w == "chdir" { bflog.purity.OUTSIDE } else { bflog.purity.AROUND }, line, "process.$w"); return }
+        if (root == "window" || root == "globalThis" || root == "self") && first + 2 == n && (bflog.lex.one_of(PLAIN_CALLS, w) || bflog.lex.one_of(PLAIN, w)) { return }
+        if root == "document" && first + 2 == n && bflog.lex.one_of(PIECES, w) { return }
+        if bflog.lex.one_of(PAGE, root) {
+            let moves = f.word(n - 2) == "location" && (w == "replace" || w == "assign" || w == "reload")
+            let reads = !moves && root != "localStorage" && root != "sessionStorage" && (bflog.lex.one_of(VIEWS, w) || bflog.lex.one_of(VALUES, w))
+            out.act(if reads { bflog.purity.AROUND } else { bflog.purity.OUTSIDE }, line, "$root.$w")
+            return
+        }
+        if bflog.lex.one_of(PLAIN, root) && first + 2 == n { if root == "React" { if bflog.lex.one_of(STATES, w) { out.act(bflog.purity.READS, line, move w) } }; return }
+        if f.imports.lookup(root) is .Some(x) { if first + 2 == n {
+            let p = package(x.path)
+            if changes_first(x.path, w) { out.write(f.argument(u, 0, o + 1, to), line, "$root.$w"); return }
+            if bflog.lex.one_of(PLAIN_PACKAGES, p) || bflog.lex.one_of(REACHING_PACKAGES, p) || p == "react" || x.name == "*" { imported(mut out, x, w.clone(), made, line, with, waits); return }
+        } }
+    }
+    if first + 2 == n && root == "this" && (w == "setState" || w == "forceUpdate") { out.write(.Same, line, move w); return }
+    if first + 2 == n && root == "this" { out.calls.push(bflog.purity.Call { how: .Same, name: w.clone(), line, on: .Same, with, hint: guessed(w, waits) }); return }
+    if made { out.calls.push(bflog.purity.Call { how: .New, name: "new $w", class: w.clone(), line, on: .Fresh, with }); return }
+    if (root == "res" || root == "response" || root == "reply") && to > o + 1 && bflog.lex.one_of(ANSWERS, w) { out.act(bflog.purity.OUTSIDE, line, "$root.$w"); return }
+    let on = f.value(u, n - 2, 0)
+    if (w == "push" || w == "replace") && (std.text.lower(f.word(n - 2)).ends_with("history") || f.word(n - 2) == "router") { out.act(bflog.purity.OUTSIDE, line, "${f.word(n - 2)}.$w"); return }
+    if bflog.lex.one_of(EITHER, w) && f.is_used(first) {
+        if on != bflog.purity.Origin.Fresh { out.calls.push(bflog.purity.Call { how: .Method, name: move w, line, on, with, hint: if waits { bflog.purity.OUTSIDE } else { 0u64 } }) }
+        return
+    }
+    if on == bflog.purity.Origin.Fresh && bflog.lex.one_of(BUILDS, w) { out.changes += 1; return }
+    if bflog.lex.one_of(MUTATORS, w) { out.write(on, line, move w); return }
+    if bflog.lex.one_of(STORES, w) {
+        out.write(on, line, w.clone())
+        if on != bflog.purity.Origin.Fresh { out.calls.push(bflog.purity.Call { how: .Method, name: move w, line, on, with, hint: if waits { bflog.purity.OUTSIDE } else { 0u64 } }) }
+        return
+    }
+    if bflog.lex.one_of(REACHES, w) { out.act(bflog.purity.OUTSIDE, line, move w); return }
+    if bflog.lex.one_of(VIEWS, w) { out.act(bflog.purity.AROUND, line, move w); return }
+    if bflog.lex.one_of(VALUES, w) && (!waits || bflog.lex.one_of(SETTLED, w)) { return }
+    // `a.get('b')`, where `a.get('/b')` and `await a.get('b')` may be requests.
+    if w == "get" && !waits && o + 2 == to && f.t[o + 1].kind == bflog.lex.Kind.Text && !bflog.calls.named(f.src, f.t.view_of(), o + 1).contains("/") && f.word(to + 2) != "then" { return }
+    if (w == "get" || w == "has") && on == bflog.purity.Origin.Fresh { return }
+    out.calls.push(bflog.purity.Call { how: .Method, name: w.clone(), line, on: if on == bflog.purity.Origin.Mine { .Other } else { on }, with, hint: guessed(w, waits) })
+}
+
+fn guessed(name: str, waits: bool) -> u64 { if waits || bflog.lex.one_of(VERBS, verb(name)) { bflog.purity.OUTSIDE } else if name.starts_with("use") && name.len() > 3 && bflog.lex.is_upper(name.byte(3)) { bflog.purity.READS } else { 0 } }
+
+/// Notes the call of `name` from another file or a package.
+fn imported(mut out: bflog.purity.Unit, x: Import, move name: str, made: bool, line: u64, with: bflog.purity.Origin, waits: bool) {
+    let p = package(x.path)
+    if bflog.lex.one_of(PLAIN_PACKAGES, p) { return }
+    if bflog.lex.one_of(CLOCK_PACKAGES, p) { out.notes |= bflog.purity.CLOCK; return }
+    if bflog.lex.one_of(REACHING_PACKAGES, p) { out.act(bflog.purity.OUTSIDE, line, move name); return }
+    if bflog.lex.one_of(LOADS, name) { out.act(bflog.purity.OUTSIDE, line, move name); return }
+    if bflog.lex.one_of(STATES, name) { out.act(bflog.purity.READS, line, move name); return }
+    if bflog.lex.one_of(HOOKS, name) || p == "react" { return }
+    if made { out.calls.push(bflog.purity.Call { how: .New, name: "new $name", class: move name, line, on: .Fresh, with }); return }
+    let hint = guessed(name, waits)
+    out.calls.push(bflog.purity.Call { how: .Import, name: move name, class: x.path.clone(), line, with, hint })
+}
+
+/// Notes the functions of ours that a call in `from..to` is handed by name: `a.map(b)`.
+fn handed(f: File, mut out: bflog.purity.Unit, u: u64, from: u64, to: u64) {
+    if from >= to { return }
+    let at = from
+    for e in bflog.calls.cuts(f.t.view_of(), f.mate.view_of(), from, to) {
+        let i = at
+        at = e + 1
+        if i + 1 != e || !f.is_name(i) { continue }
+        let w = f.word(i)
+        if f.variable(u, w) is .Some(v) { if v.what == What.Function { out.calls.push(bflog.purity.Call { how: .Local, name: move w, local: v.unit, line: f.t[i].line, with: .Other }) }; continue }
+        if f.imports.lookup(w) is .Some(x) { if x.name != "*" && !bflog.lex.is_upper(w.byte(0)) { out.calls.push(bflog.purity.Call { how: .Import, name: if x.name == "default" { w.clone() } else { x.name.clone() }, class: x.path.clone(), line: f.t[i].line, with: .Other, sure: true }) } }
+    }
+}
+
+/// Notes what token `i` does in unit `u`.
+fn step(f: File, mut out: bflog.purity.Unit, u: u64, i: u64, jsx: bool) {
+    let x = f.t[i]
+    let c = x.code
+    if c == 40 && i > 0 {
+        let n = f.callee(i)
+        if f.is_callee(n) && !f.quiet[n] { call(f, mut out, u, n, i) }
+        return
+    }
+    if (c == bflog.lex.INCREMENT || c == bflog.lex.DECREMENT) && i > 0 {
+        if f.joined(i) && (f.is_name(i - 1) || f.code(i - 1) == 93) { assign(f, mut out, u, i - 1, "++") } else { assign(f, mut out, u, f.chain_end(i + 1), "++") }
+        return
+    }
+    if bflog.calls.sets(c) && i > 0 && !f.sets[i] {
+        let attribute = jsx && f.joined(i) && f.joined(i + 1) && (f.code(i + 1) == 123 || (i + 1 < f.t.len() && f.t[i + 1].kind == bflog.lex.Kind.Text))
+        if !attribute && !(f.is_name(i - 1) && i > 1 && f.word(i - 2) == "type" && !f.is_dotted(i - 2)) { assign(f, mut out, u, i - 1, " =") }
+        return
+    }
+    if !f.is_name(i) { return }
+    let w = f.word(i)
+    if w == "delete" && !f.is_dotted(i) && i + 1 < f.t.len() { assign(f, mut out, u, f.chain_end(i + 1), " deleted"); return }
+    if f.is_dotted(i) || f.code(i + 1) == 58 && i > 0 && (f.code(i - 1) == 123 || f.code(i - 1) == 44) { return }
+    // `this.a`, unless it is called or set.
+    if w == "this" && f.is_dot(i + 1) {
+        let next = f.code(i + 3)
+        if next != 40 && next != 61 && !out.is_constructor() { out.act(bflog.purity.READS, x.line, "this.${f.word(i + 2)}") }
+        return
+    }
+    if w == "process" && f.is_dot(i + 1) && f.word(i + 2) == "env" { out.act(bflog.purity.AROUND, x.line, "process.env"); return }
+    if f.code(i + 1) == 61 { return }
+    if f.variable(u, w) is .Some(v) { if v.what == What.Let && v.origin == bflog.purity.Origin.Other { if f.vars[u].lookup(w) is .None && !f.is_outer(u, w) { out.act(bflog.purity.AROUND, x.line, move w) } }; return }
+    if bflog.lex.one_of(PAGE, w) && f.is_dot(i + 1) && !bflog.lex.one_of(PIECES, f.word(i + 2)) && !bflog.lex.one_of(PLAIN_CALLS, f.word(i + 2)) && !bflog.lex.one_of(PLAIN, f.word(i + 2)) { out.act(bflog.purity.AROUND, x.line, "$w.${f.word(i + 2)}") }
+}
+
+/// The last token of the chain that starts at token `i`: `a.b[c]`.
+fn File.chain_end(f: File, i: u64) -> u64 {
+    let last = i
+    let next = i + 1
+    while next < f.t.len() {
+        if f.is_dot(next) { last = next + 1; next += 2; continue }
+        if f.code(next) == 91 && f.joined(next) && f.mate[next] != NONE { last = f.mate[next]; next = last + 1; continue }
+        break
+    }
+    std.num.min(last, f.t.len() - 1)
+}
+
+/// The name of the class around the function `e`.
+fn class_of(f: File, l: bflog.lex.Lang, e: bflog.params.Extent) -> str {
+    if e.place != bflog.params.Place.Method || e.class_from == NONE { return "" }
+    for i in e.class_from..e.class_to { if f.t[i].kind == bflog.lex.Kind.Class { return bflog.unused.class_at(f.src, f.t.view_of(), f.mate.view_of(), l, i).name } }
+    ""
+}
+
+/// The tokens of a file, before its functions are known.
+pub fn open(src: str, l: bflog.lex.Lang) -> File {
+    let toks = bflog.lex.tokens(src, l)
+    let mates = bflog.scan.mates(src, toks.view_of(), true)
+    let n = toks.len()
+    File { src: src.clone(), t: move toks, mate: move mates, home: Vec.filled<u64>(n, NONE), quiet: Vec.filled<bool>(n, false), sets: Vec.filled<bool>(n, false), outer: [], vars: [], imports: Map.new() }
+}
+
+pub fn read(src: str, l: bflog.lex.Lang, path: str) -> bflog.purity.Part {
+    let r = bflog.scan.scan(src, l, 0, NONE)
+    let f = open(src, l)
+    let n = f.t.len()
+    let out = bflog.purity.Part {}
+    let unit_of: Vec<u64> = []
+    let opens: Map<u64, u64> = Map.new()
+    let folded: Vec<u64> = []
+    for k in 0..r.extents.len() {
+        let e = r.extents[k]
+        let g: view bflog.scan.Func = r.funcs[k]
+        let around = f.home[e.start]
+        let folds = around != NONE && (e.place == bflog.params.Place.Param || f.folds(e.start))
+        let u = if folds { around } else { out.units.len() }
+        if folds { out.units[u].decisions += g.cyclomatic - 1; folded.push(k) } else {
+            let still = false
+            for j in e.head..e.start { if f.word(j) == "static" { still = true } }
+            let class = class_of(f, l, e)
+            out.units.push(bflog.purity.Unit { path: path.clone(), top: around == NONE && e.place != bflog.params.Place.Method && g.name != "(anonymous)", class: move class, name: g.name.clone(), single: still, outer: around, line: g.line, end_line: g.end_line, lines: g.code_lines, decisions: g.cyclomatic - 1 })
+            f.outer.push(around)
+            f.vars.push(Map.new())
+            opens.insert(e.start, u)
+        }
+        unit_of.push(u)
+        for i in e.start..std.num.min(e.end + 1, n) { f.home[i] = u }
+    }
+    f.vars.push(Map.new())
+    for i in 0..n { if f.word(i) == "import" && f.t[i].first { bring(mut f, i) } }
+    for k in 0..r.extents.len() {
+        let e = r.extents[k]
+        let (from, to) = f.parameters(e)
+        let whole = opens.lookup(e.start) is .Some(_) && unit_of[k] == (opens.lookup(e.start) ?? NONE)
+        // What a callback gets comes from what the call is on.
+        let origin: bflog.purity.Origin = .Passed
+        let start: Option<bflog.purity.Origin> = .None
+        if !whole {
+            origin = .Other
+            let o = f.holder(e.start)
+            if o != NONE && o > 0 {
+                let m = f.callee(o)
+                if f.is_dotted(m) { let on = f.value(unit_of[k], m - 2, 0); if on == bflog.purity.Origin.Passed || on == bflog.purity.Origin.Mine { origin = on } }
+                // What `reduce` collects in is its second argument.
+                if (f.word(m) == "reduce" || f.word(m) == "reduceRight") && f.mate[o] != NONE { start = .Some(f.argument(unit_of[k], 1, o + 1, f.mate[o])) }
+                // Immer hands out a copy.
+                if f.word(m) == "produce" { origin = .Fresh }
+            }
+        }
+        for i in f.names(from, to) { put(mut f, unit_of[k], f.word(i), Var { origin: if i == from { start ?? origin } else { origin }, what: if whole { .Param } else { .Value } }) }
+        for i in e.start..std.num.min(e.body + 1, n) { f.quiet[i] = true }
+        // The declared name is a variable of the function around it.
+        if whole && e.place == bflog.params.Place.Free && out.units[unit_of[k]].name != "(anonymous)" { let name = out.units[unit_of[k]].name.clone(); put(mut f, f.outer[unit_of[k]], name, Var { origin: .Fresh, what: .Function, unit: unit_of[k] }) }
+    }
+    for i in 0..n {
+        let w = f.word(i)
+        if (w == "const" || w == "let" || w == "var") && f.t[i].kind == bflog.lex.Kind.Word && f.word(i + 1) != "enum" { declare(mut f, i, opens) }
+        if f.t[i].kind == bflog.lex.Kind.Catch && f.code(i + 1) == 40 && f.is_name(i + 2) && f.home[i] != NONE { put(mut f, f.home[i], f.word(i + 2), Var { origin: .Fresh, what: .Value }); f.quiet[i + 2] = true }
+    }
+    for i in 0..n { let u = f.home[i]; if u != NONE && !f.quiet[i] { step(f, mut out.units[u], u, i, l.jsx) } }
+    for k in 0..r.classes.len() {
+        let e = r.classes[k]
+        for i in e.head..e.body { if f.t[i].kind == bflog.lex.Kind.Class && f.word(i) == "class" { let bflog.unused.Class { name, parents } = bflog.unused.class_at(src, f.t.view_of(), f.mate.view_of(), l, i); if name.len() > 0 { out.kin.push(bflog.purity.Kin { name: move name, parents: move parents }) }; break } }
+    }
+    out
+}

@@ -1,0 +1,570 @@
+namespace bflog.tests.unused
+
+/// Every finding as `name`, `name (tests)` or `name (why)`, in the order of the files. A class is `class name`.
+fn unused(move files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    let read: Vec<(str, Option<str>)> = []
+    for (path, text) in move files { read.push((move path, .Some(move text))) }
+    let out: Vec<str> = []
+    for f in bflog.unused.find(bflog.sort_files(move read)) {
+        out.push(if f.verdict == bflog.unused.Verdict.TestsOnly { "${f.name} (tests)${if f.why.len() > 0 { " (${f.why})" } else { "" }}" } else { bflog.described(f) })
+    }
+    std.text.join(out, ", ")
+}
+
+/// The same where classes `A` to `E` are used, for tests about what is in them.
+fn members(move files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    files.push(("names.txt", "A B C D E"))
+    unused(move files)
+}
+
+test "a function is unused when its name is nowhere else" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert members([("a.rb", "class A\n  def b; c; end\n  def c; end\n  def d?; end\n  def self.e!(f) = f\nend\n")]) == "b, c (only b uses it), d?, e!"
+        assert members([("a.ts", "export function a() { return b() }\nfunction b() {}\nexport const c = async (d) => d\nclass E { f = () => 1; g() { return 2 } }\n")]) == "a, b (only a uses it), c, f, g"
+        assert members([("a.py", "def a(): pass\nclass B:\n    def c(self): return a()\n")]) == "a (only c uses it), c"
+        assert unused([("a.go", "package a\n\nfunc b() { c() }\nfunc c() {}\nfunc (d *D) e() {}\n")]) == "b, c (only b uses it), e"
+        assert unused([("a.rs", "fn a() { b() }\nfn b() {}\nimpl C { pub fn d(&self) {} }\n")]) == "a, b (only a uses it), d"
+        assert unused([("a.rs", "mod a { fn b() {} }\n")]) == "b"
+        assert unused([("a.js", "const a = function () {};\nexports.b = function () {};\n")]) == "a, b (it is a value of an object)"
+        assert members([("a.swift", "func a() { b() }\nfunc b() { }\nstruct C { func d() { } }\n")]) == "a, b (only a uses it), d"
+        assert unused([("a.c", "static int a(void)\n{\n\treturn b();\n}\nint b(void)\n{\n\treturn 1;\n}\n")]) == "a, b (only a uses it)"
+    }
+}
+
+test "a use in any file counts: config, templates, strings and comments" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "def a; end\ndef b; end\ndef c; end\ndef d; end\ndef e; end\n"), ("b.yml", "run: a\n"), ("c.erb", "<%= b %>\n"), ("d.js", "f('c')\n"), ("e.min.js", "d()\n")]) == "e"
+    }
+}
+
+test "defining a name twice is not a use" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert members([("a.rb", "class A\n  def b; end\nend\n"), ("c.rb", "class C\n  def b; end\nend\n")]) == "b, b"
+    }
+}
+
+test "functions only tests use are listed apart, and test helpers not at all" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("lib/a.rb", "def a; end\ndef b; end\n"), ("test/a_test.rb", "def helper; end\na\n")]) == "a (tests), b"
+        assert unused([("lib/test_helpers.rb", "def a; end\n"), ("src/mocks/b.ts", "function b() {}\n"), (".storybook/c.ts", "function c() {}\n"), ("src/test-utils.ts", "function d() {}\n")]) == ""
+        assert unused([("a.ts", "export function a() {}\n"), ("a.spec.ts", "a()\n")]) == "a (tests)"
+    }
+}
+
+test "vendored code uses names but its own functions are not listed" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("vendor/a.js", "function a() { b() }\n"), ("b.js", "function b() {}\nfunction c() {}\n")]) == "c"
+    }
+}
+
+test "a class with a parent from a library may be called by it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert members([("a.rb", "class A < B::C\n  def d; end\n  def self.e; end\n  class << self\n    def f; end\n  end\nend\n")]) == "d (its class builds on B::C, which is not in this repository), e (its class builds on B::C, which is not in this repository), f (its class builds on B::C, which is not in this repository)"
+        assert members([("a.tsx", "class A extends React.Component<Props> { b() { return 1 } }\nclass C implements D { e() { return 1 } }\n")]) == "b (its class builds on React.Component, which is not in this repository), e (its class builds on D, which is not in this repository)"
+        assert members([("a.py", "class A(b.C, metaclass=D):\n    def e(self): pass\n")]) == "e (its class builds on b.C, which is not in this repository)"
+        assert unused([("a.rs", "impl<T> fmt::Display for A<T> { fn b(&self) {} }\n")]) == "b (its class builds on fmt::Display, which is not in this repository)"
+        assert members([("a.swift", "class A: B { func c() { } }\n")]) == "c (its class builds on B, which is not in this repository)"
+    }
+}
+
+test "a parent in the repository leads to its own parent" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert members([("a.rb", "class A < B\n  def c; end\nend\n"), ("b.rb", "class B\nend\n")]) == "c"
+        assert members([("a.rb", "class A < B\n  def c; end\nend\n"), ("b.rb", "class B < D\nend\n")]) == "c (its class builds on D, which is not in this repository)"
+        assert unused([("a.rs", "trait A { fn b(&self) {} }\nimpl A for C { fn b(&self) {} }\n")]) == "b, b"
+        // Neither ends.
+        assert members([("a.rb", "class A < B\n  def c; end\nend\nclass B < A\nend\n")]) == "c"
+    }
+}
+
+test "a mixin from a library may call the class that includes it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert members([("a.rb", "class A\n  class E < StandardError; end\n  include B::C, D\n  def f; end\nend\n")]) == "f (its class builds on B::C, which is not in this repository)"
+        assert members([("a.rb", "class A\n  include B\n  def f; end\nend\n"), ("b.rb", "module B\n  extend ActiveSupport::Concern\nend\n")]) == "f"
+        assert members([("a.rb", "class A\n  include Mongoid::Document\n  def f; include G; end\nend\n")]) == "f"
+    }
+}
+
+test "a call with a block does not define its name" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert members([("a.rb", "class A\n  b do |c|\n    1\n  end\n  d { 1 }\n  e :f, g: true, if: -> { 1 }\n  H = ->(i) { 1 }\nend\n")]) == "H"
+        assert members([("a.swift", "struct A { var b: Int { 1 } }\nc { 1 }\n")]) == "b"
+        assert unused([("a.ts", "const a: B<C> = async () => 1\nconst d = e ? () => 1 : () => 2\n")]) == "a, constant d"
+        // A method defined in such a block is still a method.
+        assert members([("a.rb", "module A\n  class_methods do\n    def b; end\n  end\nend\n")]) == "b"
+    }
+}
+
+test "a parent of the same name in another namespace is another class" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert members([("a.rb", "class A < B::Base\n  def c; end\nend\n"), ("d.rb", "module D\n  class Base\n  end\nend\n")]) == "c (its class builds on B::Base, which is not in this repository)"
+        assert members([("a.rb", "class A < D::Base\n  def c; end\nend\n"), ("d.rb", "module D\n  class Base < StandardError\n  end\nend\n")]) == "c"
+        assert unused([("a.rs", "impl super::A for C { fn b(&self) {} }\n"), ("b.rs", "trait A {}\n")]) == "b"
+    }
+}
+
+test "other ways to be called without a name are doubtful" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert members([("a.rb", "module A\n  def b\n    super\n  end\nend\n")]) == "b (it calls super)"
+        assert members([("a.rb", "module A\n  def to_b; end\n  def self.to_c; end\nend\n")]) == "to_b (a library may convert with it), to_c (a library may convert with it)"
+        assert unused([("a.ts", "f({ a() { return 1 }, b: () => 1 })\nx.c = () => 1\n")]) == "a (it is a value of an object), b (it is a value of an object), c (it is a value of an object)"
+        assert unused([("a.ts", "export default function a() {}\n")]) == "a (a default export can be imported under any name)"
+        assert unused([("a.py", "@app.route('/')\ndef a(): pass\n@property\ndef b(): pass\n")]) == "a (@app.route marks it), b"
+        assert unused([("a.rs", "#[no_mangle]\npub extern \"C\" fn a() {}\n#[inline]\nfn b() {}\n#[test]\nfn c() {}\n")]) == "a (#[no_mangle] marks it), b"
+        assert unused([("a.go", "package a\n\nfunc (a *A) B() {}\nfunc (a *A) c() {}\nfunc D() {}\n")]) == "B (an interface from a library may need it), c, D"
+    }
+}
+
+test "a name put together at run time is doubtful" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "def handle_a; end\ndef b_handler; end\ndef c; end\nsend(\"handle_#{x}\")\nsend(\"#{x}_handler\")\n")]) == "handle_a (its name may be built from handle_), b_handler (its name may be built from _handler), c"
+        assert unused([("a.ts", "function on_a() {}\nf[`on_$${x}`]()\n")]) == "on_a (its name may be built from on_)"
+        assert unused([("a.rb", "def tick_a; end\ndef b_tock; end\nsend('tick_' + x)\nsend(x + '_tock')\n")]) == "tick_a (its name may be built from tick_), b_tock (its name may be built from _tock)"
+        assert unused([("a.py", "def do_a(): pass\ndef do_b(): pass\ndef c_a(): pass\nf\"do_{x}\"\n")]) == "do_a (its name may be built from do_), do_b (its name may be built from do_), c_a"
+        assert unused([("a.py", "def visit_a(): pass\n\"visit_%s\" % x\n")]) == "visit_a (its name may be built from visit_)"
+        assert unused([("a.ts", "function handleA() {}\nfunction handled() {}\nfunction onB() {}\nfunction cChanged() {}\nx['handle' + y]\nx[`on$${y}`]\nx[`$${y}Changed`]\n")]) == "handleA (its name may be built from handle), handled, onB (its name may be built from on), cChanged (its name may be built from Changed)"
+        assert unused([("a.c", "void cmd_a(void)\n{\n}\n#define B(x) cmd_##x\n")]) == "cmd_a (its name may be built from cmd_)"
+        // Part of a longer text is not a name.
+        assert unused([("a.rb", "def from_a; end\ndef b_id; end\nputs \"mail from_#{x} or #{y}_id now\"\n")]) == "from_a, b_id"
+    }
+}
+
+test "what a language calls itself, and values that only borrow a name, are not findings" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert members([("a.rb", "class A\n  def initialize; end\n  def respond_to_missing?(a, b); end\n  def self.inherited(c); end\nend\n")]) == ""
+        assert members([("a.py", "class A:\n    def __enter__(self): pass\n")]) == ""
+        assert unused([("a.go", "package a\n\nfunc main() {}\nfunc init() {}\n")]) == ""
+        assert members([("a.ts", "class A { constructor() { b(1) } }\nf(function c() {})\nsetTimeout(() => 1)\nfunction d({ e = () => 1 }) {}\nd()\n")]) == ""
+    }
+}
+
+test "Ruby finds a parent from the namespace outward" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert members([("a.rb", "module A\n  module B\n    class C < Base\n      def d; end\n    end\n  end\nend\n"), ("e.rb", "module E\n  class Base\n  end\nend\n")]) == "d (its class builds on Base, which is not in this repository)"
+        assert members([("a.rb", "module A\n  module B\n    class C < Base\n      def d; end\n    end\n  end\nend\n"), ("e.rb", "module A\n  class Base\n  end\nend\n")]) == "d"
+        assert members([("a.rb", "class A < R::Render::HTML\n  def b; end\nend\n"), ("c.rb", "module Render\n  class HTML\n  end\nend\n")]) == "b (its class builds on R::Render::HTML, which is not in this repository)"
+        assert members([("a.rb", "class A < R::Base\n  def b; end\nend\n"), ("c.rb", "module R\n  module D\n  end\nend\nclass Base\nend\n")]) == "b (its class builds on R::Base, which is not in this repository)"
+    }
+}
+
+test "a class that only tests declare is not a parent" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert members([("a.py", "class A(B):\n    def c(self): pass\n"), ("tests/b.py", "class B: pass\n")]) == "c (its class builds on B, which is not in this repository)"
+    }
+}
+
+test "every declaration of a class counts for its methods" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert members([("a.rb", "class A\n  def b; end\nend\n"), ("c.rb", "class A < D\nend\n")]) == "b (its class builds on D, which is not in this repository)"
+        assert members([("a.swift", "struct A { func b() { } }\nextension A: C { }\n")]) == "b (its class builds on C, which is not in this repository)"
+        assert unused([("a.rs", "impl A { fn b(&self) {} }\nimpl fmt::Display for A { }\n")]) == "b"
+        assert unused([("a.rb", "A::B.class_eval do\n  def c; end\nend\n")]) == "c (class_eval adds it to another class)"
+    }
+}
+
+test "a mark on the line above counts" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert members([("a.swift", "class A {\n    @IBAction\n    func b() { }\n    @MainActor\n    func c() { }\n}\n")]) == "b (@IBAction marks it), c"
+        assert members([("a.ts", "class A {\n  @Get('/x')\n  b() { return 1 }\n}\n")]) == "b (@Get marks it)"
+        assert unused([("a.c", "__attribute__((constructor))\nstatic void a(void)\n{\n}\n")]) == "a (constructor marks it)"
+        assert members([("a.rb", "class A\n  @b = 1\n  def c; end\nend\n")]) == "c"
+    }
+}
+
+test "test files are known by the names their tools look for" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("test_a.py", "def a(): pass\n"), ("b/tests.py", "def b(): pass\n"), ("conftest.py", "def pytest_c(): pass\n"), ("Tests/D/E.swift", "func d() { }\n"), ("requests.py", "def e(): pass\n"), ("test_unit/f.py", "def f(): pass\n")]) == "e, f"
+        assert unused([("lib/fixtures.rb", "def a; end\n"), ("src/fixtures.ts", "export const b = 1\n")]) == "a"
+    }
+}
+
+test "names a framework or a language looks for" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert members([("a.rb", "module A\n  def self.included(b); end\n  def inspect; end\n  def as_json; end\nend\n")]) == ""
+        assert members([("a.ts", "export async function getServerSideProps() {}\nexport const loader = async () => 1\nclass A { toJSON() { return 1 } loader() { return 1 } }\n")]) == "getServerSideProps (a framework may look for it), loader (a framework may look for it), loader"
+        assert unused([("a.c", "ISR(B)\n{\n	c();\n}\n")]) == ""
+    }
+}
+
+test "what only unused code uses is unused, and names its user" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "def a; b; end\ndef b; c; end\ndef c; end\n")]) == "a, b (only a uses it), c (only b uses it)"
+        assert unused([("a.ts", "export function a() { return b() + c() }\nfunction b() {}\nfunction c() {}\nc()\n")]) == "a, b (only a uses it)"
+        assert unused([("a.go", "package a\n\nfunc b() { c() }\nfunc c() {}\n")]) == "b, c (only b uses it)"
+        assert unused([("a.rb", "def a; d; end\ndef b; d; end\ndef c; d; end\ndef d; end\n")]) == "a, b, c, d (only a, b and 1 more use it)"
+        // Loops.
+        assert unused([("a.rb", "def a; a; end\ndef b; c; end\ndef c; b; end\n")]) == "a (its name is only in itself), b (only c uses it), c (only b uses it)"
+    }
+}
+
+test "what a possible use needs is used" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.ts", "export default function a() { return b() }\nfunction b() {}\n")]) == "a (a default export can be imported under any name)"
+        assert unused([("vendor/a.js", "function a() { b() }\n"), ("b.js", "function b() {}\n")]) == ""
+        assert unused([("a.py", "def main(): a()\ndef a(): pass\n")]) == ""
+    }
+}
+
+test "what tests reach through other code is listed apart" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "def a; b; end\ndef b; end\n"), ("test/a_test.rb", "a\n")]) == "a (tests), b (tests) (only a uses it)"
+    }
+}
+
+test "a class is unused when nothing names it, and stands for all that is in it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "class A\n  B = 1\n  def perform; c; end\n  def d; A; end\nend\ndef c; end\nx.perform\n")]) == "class A (its name is only in itself), c (only A uses it)"
+        assert unused([("a.ts", "export class A { b() { return 1 } }\n")]) == "class A"
+        assert unused([("a.py", "class A:\n    def b(self): pass\nclass C:\n    pass\nC()\n")]) == "class A"
+        assert unused([("a.swift", "struct A { func b() { } }\n")]) == "struct A"
+        // It may extend a class from a library.
+        assert unused([("a.swift", "struct A { func b() { } }\nextension A { func c() { } }\n")]) == "b, c"
+        assert unused([("a.rb", "class A; end\n"), ("test/a_test.rb", "A.new\n")]) == "class A (tests)"
+    }
+}
+
+test "a namespace is used when a class in it is" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "module A\n  class B\n    def c; end\n  end\n  def self.d; end\nend\nB.new.c\n")]) == "d"
+    }
+}
+
+test "a constant is unused when nothing names it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "class A\n  B = [1,\n    2].freeze\n  C = 3\n  def d; C; end\nend\nA.new.d\n")]) == "constant B"
+        assert unused([("a.ts", "export const a = 1\nconst b: Map<string, number> = new Map()\nlet c\nexport const d = { e: 1 }\nf(d)\n")]) == "constant a, constant b, constant c"
+        assert unused([("a.py", "A = 1\nb: int = 2\n__all__ = []\nclass C:\n    d = 1\nC()\n")]) == "constant A, constant b"
+        assert unused([("a.go", "package p\n\nconst a = 1\nvar (\n\tb = 2\n\tc = []int{\n\t\t1,\n\t}\n)\nvar _ = 1\n")]) == "constant a, constant b, constant c"
+        assert unused([("a.rs", "#[allow(x)]\npub(crate) const A: u8 = 1;\nstatic B: u8 = 2;\nconst fn c() {}\n")]) == "constant A, constant B, c"
+        assert unused([("a.swift", "private let a = 1\nenum B {\n    static let c = 2\n    case d\n}\nB.d\n")]) == "constant a, constant c"
+        assert unused([("a.rb", "A = 1\n"), ("test/a_test.rb", "A\n")]) == "constant A (tests)"
+    }
+}
+
+test "a type is unused when nothing names it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.ts", "interface A { b: string }\nenum C { D }\nexport type E<F> = F | A\nconst enum G { H }\ndeclare global { interface Window { i: string } }\n")]) == "interface A (only E uses it), enum C, type E, enum G"
+        assert unused([("a.rs", "pub struct A { b: u8 }\nenum C { D }\ntrait E {}\nstruct F;\nimpl F {}\n")]) == "struct A, enum C, trait E"
+        assert unused([("a.go", "package p\n\ntype a struct {\n\tb int\n}\ntype c = int\n")]) == "type a, type c"
+        assert unused([("a.swift", "protocol A { }\ntypealias B = Int\n")]) == "protocol A, typealias B"
+    }
+}
+
+test "what an unused constant uses is unused, unless making it runs code" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "A = 1\nB = [A].freeze\nC = { a: B }\n")]) == "constant A (only B uses it), constant B (only C uses it), constant C"
+        assert unused([("a.ts", "const a = listen(b)\nfunction b() {}\nfunction listen() {}\n")]) == "constant a (making its value runs code)"
+        assert unused([("a.ts", "const a = { b: () => c() }\nfunction c() {}\n")]) == "constant a, c (only a uses it)"
+        assert unused([("a.ts", "const A = memo(() => c())\nfunction c() {}\n")]) == "constant A, c (only A uses it)"
+        assert unused([("a.rb", "A = B.build(:c)\nclass B; end\n")]) == "constant A (making its value runs code)"
+        assert unused([("a.ts", "const a = orm.define(b)\nfunction b() {}\n")]) == "constant a (making its value runs code)"
+        assert unused([("a.go", "package a\n\nvar b = hooks.New(c)\nvar d = errors.New(\"e\")\nfunc c() {}\n")]) == "constant b (making its value runs code), constant d"
+    }
+}
+
+test "declaring several names at once, or a pattern, lists none" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.ts", "const a = 1, b = 2\nconst { c } = d\nlet e, f\n")]) == ""
+        // The value of each depends on its place.
+        assert unused([("a.go", "package a\n\nconst (\n\ta = iota\n\tb\n)\n")]) == ""
+    }
+}
+
+test "exporting a name or hiding it is not a use" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.ts", "const a = 1\nfunction b() {}\nconst c = 1\nexport { a, b, c as d }\n")]) == "constant a, b"
+        assert unused([("a.rb", "class A\n  B = 1\n  private_constant :B\nend\nA.new\n")]) == "constant B"
+    }
+}
+
+test "a constant that a library may read is doubtful" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "class A < RuboCop::Cop::Base\n  MSG = 'b'\nend\nf(A)\n")]) == "constant MSG (its class builds on RuboCop::Cop::Base, which is not in this repository)"
+        assert unused([("a.rb", "class A < ActionController::Base\n  include B::C\n  D = 1\nend\nf(A)\n")]) == "constant D"
+        assert unused([("a.ts", "export const metadata = {}\nconst b_key = 1\nx[`$${y}_key`]\n")]) == "constant metadata (a framework may look for it), constant b_key (its name may be built from _key)"
+        assert unused([("a.rb", "module A\n  B = 1\nend\nmodule C\n  D = 1\nend\nA.constants\nC\n")]) == "constant B (A lists its constants), constant D"
+        assert unused([("a.swift", "struct A: B {\n    static let c = 1\n}\nA()\n")]) == "constant c (its class builds on B, which is not in this repository)"
+    }
+}
+
+test "a file is unused when no live file imports it, and stands for all that is in it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("main.ts", "import { a } from './src/a'\na()\n"), ("src/a.ts", "export function a() {}\n"), ("src/b.ts", "import { c } from './c'\nexport function a() { c() }\n"), ("src/c.ts", "export function c() {}\n")]) == "file b.ts, file c.ts (only b.ts uses it)"
+        assert unused([("main.ts", "import './src/a'\n"), ("src/a/index.ts", "export const b = 1\n"), ("src/d/index.ts", "export const e = 1\n")]) == "constant b, file d/index.ts"
+        assert unused([("a.spec.ts", "import './src/a'\n"), ("src/a.ts", "export default 1\n")]) == "file a.ts (tests)"
+    }
+}
+
+test "an import may use an alias, an ending or a style sheet" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("main.ts", "import '~ui/a'\nimport '~app/agent'\nimport '@c/ui/b.js'\nimport 'src/ui/d.module.css'\n"), ("src/ui/a.tsx", "export default 1\n"), ("src/agent/index.ts", "export default 1\n"), ("src/ui/b.ts", "export default 1\n"), ("src/ui/d.module.css", "@import './e';\n"), ("src/ui/_e.scss", ".f {}\n"), ("src/ui/g.css", ".h {}\n")]) == "file g.css"
+        // A package is no folder of ours.
+        assert unused([("package.json", "{ \"dependencies\": { \"@example/blobs\": \"^1.0.0\" } }"), ("main.ts", "import '@example/blobs'\nimport '@example/blobs/blobs'\n"), ("src/blobs.ts", "export default 1\n")]) == "file blobs.ts"
+        assert unused([("package.json", "\"build\": \"node src/a.js && tsx b/c.ts\""), ("src/a.js", "export default 1\n"), ("b/c.ts", "export default 1\n")]) == ""
+    }
+}
+
+test "an import may leave out the folders of a file" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("main.ts", "import a from '@/router'\nimport '~/db'\nexport * from 'helpers'\nrequire('@ui/Button')\nimport('@acme/ui/theme')\n"), ("src/router.ts", "export default 1\n"), ("app/db/index.ts", "export default 1\n"), ("src/helpers.ts", "export default 1\n"), ("src/components/Button.tsx", "export default 1\n"), ("packages/ui-kit/src/theme.ts", "export default 1\n"), ("src/z.ts", "export default 1\n")]) == "file z.ts"
+        assert unused([("main.ts", "import './src/a/run'\n"), ("src/a/run.ts", "import { b } from '.'\nb()\nexport {}\n"), ("src/a/index.ts", "export function b() {}\n")]) == ""
+        // Only an import does.
+        assert unused([("main.ts", "f('router')\n"), ("src/router.ts", "export default 1\n")]) == "file router.ts"
+    }
+}
+
+test "the settings of a package name its files" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("package.json", "{ \"main\": \"lib\", \"bin\": { \"b\": \"./dist/b.js\" } }"), ("lib/index.js", "export default 1\n"), ("src/b.ts", "export default 1\n"), ("src/c.ts", "export default 1\n")]) == "file c.ts"
+        assert unused([("serverless.yml", "handler: src/a/b.handler\n"), ("src/a/b.js", "exports.c = 1\n")]) == ""
+    }
+}
+
+test "a style sheet may import another by its bare name" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("main.ts", "import './s/a.scss'\nimport './s/b.less'\n"), ("s/a.scss", "@use 'tokens' as t;\n@use './parts';\n"), ("s/_tokens.scss", ""), ("s/parts/_index.scss", "@forward 'button';\n"), ("s/parts/_button.scss", ""), ("s/b.less", "@import (reference) 'mixins';\n"), ("s/mixins.less", ""), ("s/_z.scss", "")]) == "file _z.scss"
+    }
+}
+
+test "a web framework finds files and what they export" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("app/root.tsx", "export default 1\n"), ("app/routes/a.tsx", "export default 1\n")]) == ""
+        assert unused([("docusaurus.config.js", "1\n"), ("src/theme/Footer/index.tsx", "export default 1\n")]) == ""
+        assert unused([("vercel.json", "{}"), ("api/a.ts", "export default 1\n")]) == ""
+        assert unused([("svelte.config.js", "1\n"), ("src/routes/a.ts", "export const ssr = false\nconst b = 1\nfunction c() {}\nexport const actions = { c }\n")]) == "constant ssr (a framework may look for it), constant b, constant actions (a framework may look for it)"
+        assert unused([("a.ts", "const revalidate = 60\nexport { revalidate }\n")]) == "constant revalidate (a framework may look for it)"
+        // What makes a function or class in it doubtful makes the file so.
+        assert unused([("web/pages/a.tsx", "export async function getServerSideProps() {}\n")]) == "file a.tsx (it exports getServerSideProps, which a framework may look for), getServerSideProps (a framework may look for it)"
+        assert unused([("src/a.ts", "@Entity()\nexport class A {}\n")]) == "file a.ts (@Entity marks something in it), class A (@Entity marks it)"
+    }
+}
+
+test "a folder may be loaded as a whole" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("main.js", "require.context('./src/icons', false)\n"), ("src/icons/a.js", "export default 1\n")]) == "file a.js (its path may be built from src/icons/)"
+        assert unused([("main.js", "f(path.join(__dirname, 'handlers'))\n"), ("handlers/a.js", "export default 1\n")]) == "file a.js (its path may be built from handlers/)"
+        assert unused([("main.js", "f({ migrations: ['src/migration/*.ts'] })\n"), ("src/migration/a.ts", "export default 1\n")]) == "file a.ts (its path may be built from src/migration/)"
+        // What loads it may take any export.
+        assert unused([("main.js", "require.context('./src/icons', false)\n"), ("src/icons/a.js", "export class A {}\n")]) == "file a.js (its path may be built from src/icons/), class A (its file is used as a whole)"
+        // Naming a whole project loads nothing from it.
+        assert unused([("main.js", "new URL('./apps/b/', c)\n"), ("apps/b/src/a.ts", "export default 1\n")]) == "file a.ts"
+        assert unused([("main.js", "f({ directory: './db/migrations' })\n"), ("db/migrations/a.js", "export default 1\n")]) == "file a.js (its path may be built from db/migrations/)"
+        assert unused([("src/main.ts", "f([__dirname + '/entity/*.{ts,js}'])\nexport {}\n"), ("src/entity/a.ts", "export default 1\n"), ("index.ts", "import './src/main'\n")]) == "file a.ts (its path may be built from src/entity/)"
+        assert unused([("main.js", "import.meta.glob('@/plugins/*.ts')\nimport.meta.glob('/src/widgets/*.ts')\nglobSync('src/commands/*.js')\nrequire(`$${__dirname}/tasks/$${f}`)\n"), ("src/plugins/a.ts", "export default 1\n"), ("src/widgets/b.ts", "export default 1\n"), ("src/commands/c.js", "export default 1\n"), ("tasks/d.js", "export default 1\n")]) == "file a.ts (its path may be built from plugins/), file b.ts (its path may be built from src/widgets/), file c.js (its path may be built from src/commands/), file d.js (its path may be built from tasks/)"
+    }
+}
+
+test "a file may take all that another exports" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("main.ts", "import * as c from './src/c'\nf(c[x.toUpperCase()])\n"), ("src/c.ts", "export const A = 1\nexport function b() {}\n")]) == "constant A (its file is used as a whole), b (its file is used as a whole)"
+        assert unused([("main.ts", "import * as c from './src/c'\nc.b()\n"), ("src/c.ts", "export const A = 1\nexport function b() {}\n")]) == "constant A"
+    }
+}
+
+test "Python's frameworks read settings by their names" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("proj/settings.py", "MIDDLEWARE = ['proj.a.B']\n"), ("proj/a.py", "class B: pass\n")]) == "constant MIDDLEWARE (a framework may read it)"
+        assert unused([("versions/a.py", "def upgrade(): pass\n")]) == "upgrade (a framework may read it)"
+        assert unused([("proj/urls.py", "app_name = 'a'\n"), ("proj/a.py", "b = 1\n")]) == "constant app_name (a framework may read it), constant b"
+    }
+}
+
+test "a constant may be read by a name made at run time" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "module A\n  B = 1\n  def self.c(d) = const_get(d.upcase)\nend\nA.c\n")]) == "constant B (A lists its constants)"
+        assert unused([("a.rb", "module A\n  E = 1\n  def self.c = const_get(:F)\nend\nA.c\n")]) == "constant E"
+        assert unused([("a.rb", "class C\n  def self.d = constants\nend\nclass A < C\n  B = 1\nend\nA.d\n")]) == "constant B (its class builds on C, which lists its constants)"
+        assert unused([("a.rb", "module C\n  def d = constants\nend\nclass A\n  extend C\n  B = 1\nend\nA.d\n")]) == "constant B (its class builds on C, which lists its constants)"
+    }
+}
+
+test "a type that adds to a library's is not a finding" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.ts", "declare global {\n  namespace NodeJS {\n    interface ProcessEnv { a: string }\n  }\n}\nexport {}\n")]) == ""
+        assert unused([("a.ts", "interface Window { a: string }\ntype B = 1\n")]) == "type B"
+        assert unused([("a.rs", "#[global_allocator]\nstatic A: B = B;\n#[no_mangle]\npub static C: u8 = 1;\n#[wasm_bindgen]\npub struct E;\n#[derive(Debug)]\npub struct D;\n")]) == "struct D"
+        assert unused([("Package.swift", "let package = Package()\n"), ("a.swift", "let b = 1\n")]) == "constant b"
+    }
+}
+
+test "a declaration that is cut short or marked is read once" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.ts", "const enum")]) == ""
+        assert unused([("main.ts", "f('./*.ts', '/*.ts', '*.ts', '~/*.ts')\n"), ("b/a.ts", "export default 1\n")]) == "file a.ts"
+        assert unused([("a.ts", "export\nconst a = 1\n")]) == "constant a"
+        assert unused([("a.swift", "public let a = 1\n@available(iOS 16, *)\nlet b = 1\n")]) == "constant a, constant b"
+    }
+}
+
+test "files that a tool finds by their place are used" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("functions/api/a.ts", "import '../../src/b'\n"), ("src/b.ts", "export default 1\n"), ("c/vite.config.ts", "1\n"), ("public/d.js", "1\n"), (".github/e.js", "1\n"), ("f/package.json", "{}"), ("f/g.js", "1\n")]) == ""
+        assert unused([("next.config.js", "1\n"), ("app/a/page.tsx", "1\n")]) == ""
+        assert unused([("web/pages/a.tsx", "export default 1\n")]) == "file a.tsx"
+    }
+}
+
+test "a file that may be run or found is doubtful, and what it uses is used" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("script/a.ts", "import '../src/b'\nexport default 1\n"), ("src/b.ts", "export default 1\n")]) == "file a.ts (people may run it by hand)"
+        assert unused([("src/a.ts", "f()\n")]) == "file a.ts (it exports nothing, so something may run it)"
+        assert unused([("main.ts", "import(`./src/$${x}.ts`)\n"), ("src/a.ts", "export default 1\n"), ("lib/b.ts", "export default 1\n")]) == "file a.ts (its path may be built from src/), file b.ts"
+        assert unused([("main.ts", "import.meta.glob([\n  './src/*.ts'])\nrequire(/* a */ join(d, '../b/' + c))\n"), ("b/c.ts", "export default 1\n"), ("src/a.ts", "export default 1\n")]) == "file c.ts (its path may be built from b/), file a.ts (its path may be built from src/)"
+        // Settings and other text with a pattern in it load nothing.
+        assert unused([("main.ts", "f({ '~src/*': ['./src/*'] })\n"), ("src/a.ts", "export default 1\n")]) == "file a.ts"
+        assert unused([("a.rb", "def b_c; end\n"), ("a.md", "send(\"b_#{d}\")\n")]) == "b_c"
+        // An address is no folder.
+        assert unused([("main.ts", "get(`/src/$${x}`)\n"), ("src/a.ts", "export default 1\n")]) == "file a.ts"
+    }
+}
+
+test "Rails finds classes by the names it derives" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("config/routes.rb", "resources :blog_posts\nresource :login\n"), ("app/a.rb", "class BlogPostsController; end\nclass LoginsController; end\nclass OldThingsController; end\n")]) == "class OldThingsController"
+        assert unused([("app/a.rb", "class Post; end\nclass PostSerializer; end\nclass OldSerializer; end\nPost.new\n")]) == "class OldSerializer"
+        // Both go together.
+        assert unused([("app/a.rb", "class Post; end\nclass PostSerializer; end\n")]) == "class Post, class PostSerializer"
+        assert unused([("app/models/a.rb", "class User\n  has_many :line_items\n  has_one :user_reply\n  has_many :entries\nend\nclass LineItem; end\nclass UserReply; end\nclass Entry; end\nclass Gone; end\nUser.new\n")]) == "class Gone"
+        assert unused([("app/a.rb", "class AHelper; end\nclass BChannel; end\n")]) == "class AHelper (Rails may load it by its name), class BChannel (Rails may load it by its name)"
+        // Only in Ruby.
+        assert unused([("lib/a.py", "class LineItem: pass\nline_items = 1\n")]) == "class LineItem, constant line_items"
+    }
+}
+
+test "a library may find a class that builds on its own" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "class A < B::C; end\n")]) == "class A (it builds on B::C, which is not in this repository)"
+        assert unused([("a.rb", "class A < B; end\nclass B < C::D; end\nB.new\n")]) == "class A (it builds on C::D, which is not in this repository)"
+        assert unused([("a.py", "class A(b.C): pass\n")]) == "class A (it builds on b.C, which is not in this repository)"
+        assert unused([("a.swift", "class A: B { }\nstruct C: D { }\n")]) == "class A (it builds on B, which is not in this repository), struct C"
+        // A worker is queued by its name, and an error is raised by it.
+        assert unused([("a.rb", "class A\n  include Sidekiq::Worker\nend\nclass B < C::NotFoundError; end\nclass D < Struct.new(:e); end\n")]) == "class A, class B, class D"
+        assert unused([("a.ts", "class A extends B.C {}\n")]) == "class A"
+    }
+}
+
+test "a class may be found through its parent" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "class A < B; end\nclass B\n  def self.inherited(c); end\nend\nB.new\n")]) == "class A (it builds on B, which may know its subclasses)"
+        assert unused([("a.rb", "class A < C; end\nclass C < B; end\nclass B\n  class << self\n    def d; subclasses; end\n  end\nend\nC.d\n")]) == "class A (it builds on B, which may know its subclasses)"
+        assert unused([("a.rb", "class A < B; end\nclass B; end\n"), ("c.rb", "B.descendants\n")]) == "class A (it builds on B, which may know its subclasses)"
+        // The database has the name.
+        assert unused([("a.rb", "class A < B; end\nclass B\n  include Mongoid::Document\nend\nB.new\n")]) == "class A (it builds on B, which may know its subclasses)"
+        assert unused([("a.py", "class A(B): pass\nclass B:\n    def __init_subclass__(cls): pass\nB()\n")]) == "class A (it builds on B, which may know its subclasses)"
+        // Not through itself.
+        assert unused([("a.rb", "class A\n  def self.inherited(c); end\nend\n")]) == "class A"
+    }
+}
+
+test "scripts of a database are run by their file names" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("db/migrate/20260101_a.rb", "class A\n  def up; b; end\nend\n"), ("c.rb", "def b; end\n")]) == ""
+    }
+}
+
+test "a use by unused code is named where tests use it too" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "def a; b; end\ndef b; end\n"), ("test/a_test.rb", "a\nb\n")]) == "a (tests), b (tests) (outside tests, only a uses it)"
+        assert unused([("a.rb", "class A\n  def b; c; end\nend\nclass D\n  def b; end\n  def c; b; end\nend\nA.new; D.new\n")]) == "b (only c uses it), b (only c uses it), c (only b uses it)"
+        assert unused([("a.rb", "class A\n  def b; end\nend\nclass D\n  def b; b; end\nend\nA.new; D.new\n")]) == "b (only another b uses it), b (its name is only in itself)"
+    }
+}
+
+test "what a mail library or a build calls is used" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "class A\n  def self.delivered_email(m); b; end\n  def on_complete(a, c); end\nend\ndef b; end\nf(A)\n")]) == ""
+        assert unused([("build.toml", "package = \"/plugins/a\""), ("plugins/a/index.js", "export const onPreBuild = () => a()\nfunction a() {}\n")]) == "onPreBuild (a framework may look for it)"
+    }
+}
+
+test "a class that is only reopened is not ours" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "class String\n  def shout; b; end\n  def gone; end\nend\ndef b; end\n'a'.shout\n")]) == "gone"
+        assert unused([("lib/commands/initializers/a.rb", "class A; end\n")]) == "class A"
+        assert unused([("lib/core_ext/a.rb", "module Mongoid\n  class Criteria\n    def c; end\n  end\nend\nc\n")]) == ""
+    }
+}
+
+test "names may have any letters" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.py", "class Ünused(b.Ö): pass\n")]) == "class Ünused (it builds on b.Ö, which is not in this repository)"
+        assert unused([("a.rb", "class A < Ä::Ö; end\n")]) == "class A (it builds on Ä::Ö, which is not in this repository)"
+    }
+}
+
+test "a class may hand itself over" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "class A\n  R.register(:a, self)\n  def b; f(self); end\nend\n")]) == "class A (it hands itself to other code), b (its class hands itself to other code)"
+        assert unused([("a.py", "class A(metaclass=B): pass\nclass C(metaclass=ABCMeta): pass\n")]) == "class A (its metaclass may know it), class C"
+    }
+}
+
+test "a class in an expression is a value" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.js", "const k = class A { m() { b() } }\nf(class C { n() { b() } })\nfunction b() {}\nk.m\n")]) == "n"
+        assert unused([("a.js", "class A { m() { b() } } class C { n() {} }\nfunction b() {}\nnew A().m()\n")]) == "class C"
+        assert unused([("a.ts", "export abstract class A {}\nexport default class C {}\n")]) == "class A, class C (a default export can be imported under any name)"
+    }
+}
+
+test "what marks a class may call its methods" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.ts", "@Component({})\nexport class A {\n  ngOnInit() { b() }\n}\nfunction b() {}\nf(A)\n")]) == "ngOnInit (@Component marks its class)"
+        assert unused([("a.py", "@dataclass\nclass A:\n    def b(self): pass\nA()\n")]) == "b"
+    }
+}
+
+test "Rails makes plurals" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "class User\n  has_many :addresses\n  has_many :statuses\n  has_many :boxes\n  has_many :batches\n  has_many :keys\n  has_many :people\n  has_many :children\n  has_many :api_tokens\nend\nclass Address; end\nclass Status; end\nclass Box; end\nclass Batch; end\nclass Key; end\nclass Person; end\nclass Child; end\nclass APIToken; end\nUser.new\n")]) == ""
+        assert unused([("config/routes.rb", "resource :category\nresource :address\n"), ("a.rb", "class CategoriesController; end\nclass AddressesController; end\n")]) == ""
+    }
+}
+
+test "what only names itself stays doubtful" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "class A < B::C\n  def d; @d ||= 1; end\n  def e; end\nend\nA.new\n")]) == "d (its class builds on B::C, which is not in this repository), e (its class builds on B::C, which is not in this repository)"
+    }
+}
+
+test "a note names every user" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "class A\n  def b; end\nend\nclass D\n  def b; b; end\n  def c; b; end\nend\nA.new; D.new\n")]) == "b (only c and another b use it), b (only c uses it), c"
+        assert unused([("a.rb", "def does_it; DoesIt.new; end\nclass DoesIt; end\ndef x; does_it; end\n")]) == "does_it (only x uses it), class DoesIt (only does_it uses it), x"
+        assert unused([("a.rb", "class A < Struct.new(:b) do\n  end\nend\n")]) == "class A"
+    }
+}
+
+test "the name of a class put together at run time is doubtful" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("a.rb", "class FooHandler; end\nclass BarWorker; end\nclass Baz; end\n"), ("b.rb", "f(\"#{kind}_handler\".camelize)\ng(x + \"Worker\")\n")]) == "class FooHandler (its name may be built from _handler), class BarWorker (its name may be built from Worker), class Baz"
+    }
+}
+
+test "the JSON is what Repo Lens imports as unused exports" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let files = bflog.sort_files([("a.rb", .Some("def a; end\nclass B < C\n  def d; end\nend\n")), ("e.rb", .Some("def f; end\n")), ("f_test.rb", .Some("f\n")), ("g.rb", .None), ("h.txt", .Some("B"))])
+        let out = std.bytes.Bytes.new()
+        bflog.unused_json(mut out, files, bflog.unused.find(files))
+        assert out.to_str()? == "{\"version\":\"bflog/1\",\"skipped\":[\"g.rb\"],\"findings\":[{\"class\":\"Nothing uses it\",\"symbol\":\"a\",\"evidence\":\"a.rb:1\"},{\"class\":\"Check by hand\",\"symbol\":\"d (its class builds on C, which is not in this repository)\",\"evidence\":\"a.rb:3\"},{\"class\":\"Only tests use it\",\"symbol\":\"f\",\"evidence\":\"e.rb:1\"}]}\n"
+    }
+}
+
+test "files that may hold secrets are never opened" {
+    assert bflog.may_open("config/routes.yml")
+    assert bflog.may_open("app/credentials_controller.rb")
+    for path in ["config/secrets/a.yml", ".env", "a/.env.local", "config/credentials.yml", "a.pem", "a.key", "secrets.json", "id_rsa", ".npmrc", ".ENV", "Secrets/a.yml", ".secrets", "client_secret.json", "id_ecdsa", ".dev.vars", "a.tfvars", ".pgpass", ".htpasswd", "service-account.json", "a.p8"] { assert !bflog.may_open(path) }
+}
+
+test "a file that may hold secrets is not read, and the report says so" {
+    let seen = bflog.sort_files([("a.rb", .Some("def a; end\n")), ("views/credentials/a.erb", .None), ("logo.png", .None)])
+    assert std.text.join(seen.skipped, " ") == "views/credentials/a.erb"
+}
+
+test "product code with a name like that of a test" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert unused([("app/latest_helper.rb", "def a; end\n"), ("app/product_spec.rb", "def b; end\n"), ("app/stories/c.rb", "def c; end\n")]) == "a, b, c"
+        assert unused([("a.rb", "def a; end\n"), ("views/stories/b.erb", "a\n")]) == ""
+        assert unused([("lib/system_test_helper.rb", "def a; end\n"), ("spec/b_spec.rb", "def b; end\n"), ("src/stories/c.tsx", "function c() {}\n"), ("d_spec.js", "function d() {}\n")]) == ""
+    }
+}
